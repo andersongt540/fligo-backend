@@ -1,6 +1,6 @@
 # Autenticación de Fliigo con Firebase
 
-Firebase Authentication administra las credenciales. PostgreSQL en Render sigue siendo la fuente de verdad para empresas, sucursales, usuarios, roles y suscripciones. El backend verifica el ID token de Firebase y emite el JWT interno de Fligo.
+Firebase Authentication administra las credenciales. PostgreSQL sigue siendo la fuente de verdad para empresas, sucursales, usuarios, roles y suscripciones. El backend verifica el ID token de Firebase y emite el JWT interno de Fligo. Para desplegar la API y migrar PostgreSQL desde Render a AWS, consulta [MIGRACION_AMPLIFY.md](./MIGRACION_AMPLIFY.md).
 
 ## Verificación sin claves privadas
 

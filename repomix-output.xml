@@ -43,10 +43,12 @@ The content is organized as follows:
 docs/
   AUTENTICACION_FIREBASE.md
   SUSCRIPCIONES.md
+  VENTAS_CREDITO.md
 migrations/
   001_suscripciones.sql
   002_prueba_suscripcion.sql
   003_firebase_auth.sql
+  004_ventas_credito.sql
 src/
   certs/
     sectigo-public-server-authentication-ca-dv-r36.pem
@@ -78,8 +80,13 @@ src/
     ventaRoutes.js
   utils/
     suscripcion.js
+    tenantValidation.js
   app.js
+test/
+  tenantValidation.test.js
+  ventaController.test.js
 .gitattributes
+.gitignore
 database.sql
 package.json
 </directory_structure>
@@ -141,6 +148,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS usuarios_firebase_uid_unique
   WHERE firebase_uid IS NOT NULL;
 </file>
 
+<file path="migrations/004_ventas_credito.sql">
+ALTER TABLE ventas
+  ADD COLUMN IF NOT EXISTS estado_pago VARCHAR(20) NOT NULL DEFAULT 'PAGADA',
+  ADD COLUMN IF NOT EXISTS saldo_pendiente DECIMAL(12, 2) NOT NULL DEFAULT 0.00;
+
+CREATE INDEX IF NOT EXISTS idx_ventas_deudas_pendientes
+  ON ventas (tenant_id, tienda_id, creado_en DESC)
+  WHERE estado_pago = 'PENDIENTE';
+</file>
+
 <file path="src/certs/sectigo-public-server-authentication-ca-dv-r36.pem">
 -----BEGIN CERTIFICATE-----
 MIIGTDCCBDSgAwIBAgIQOXpmzCdWNi4NqofKbqvjsTANBgkqhkiG9w0BAQwFADBf
@@ -180,6 +197,255 @@ JEltkYnTAH41QJ6SAWO66GrrUESwN/cgZzL4JLEqz1Y=
 -----END CERTIFICATE-----
 </file>
 
+<file path="src/config/firebaseTokenVerifier.js">
+const { initializeApp } = require('firebase-admin/app');
+const { getAuth } = require('firebase-admin/auth');
+
+const app = initializeApp({ projectId: process.env.FIREBASE_PROJECT_ID || 'fliigo' });
+
+module.exports = {
+  verifyIdToken: idToken => getAuth(app).verifyIdToken(idToken)
+};
+</file>
+
+<file path="src/routes/clienteRoutes.js">
+const express = require('express');
+const router = express.Router();
+const clienteController = require('../controllers/clienteController');
+const { verificarToken, autorizarRoles } = require('../middlewares/authMiddleware');
+
+// Todas las rutas de clientes requieren estar autenticado en Fligo
+router.use(verificarToken);
+
+router.post('/', clienteController.crearCliente);
+router.get('/', clienteController.obtenerClientes);
+router.get('/:id', clienteController.obtenerClientePorId);
+router.put('/:id', clienteController.actualizarCliente);
+router.delete('/:id', autorizarRoles('OWNER', 'MANAGER'), clienteController.eliminarCliente);
+
+module.exports = router;
+</file>
+
+<file path="src/routes/comunicacionRoutes.js">
+const express = require('express');
+const router = express.Router();
+const comunicacionController = require('../controllers/comunicacionController');
+const { verificarToken } = require('../middlewares/authMiddleware');
+
+router.use(verificarToken);
+
+router.post('/', comunicacionController.registrarInteraccion);
+router.get('/', comunicacionController.obtenerInteracciones);
+
+module.exports = router;
+</file>
+
+<file path="src/routes/leadRoutes.js">
+const express = require('express');
+const router = express.Router();
+const leadController = require('../controllers/leadController');
+const { verificarToken } = require('../middlewares/authMiddleware');
+
+router.use(verificarToken);
+
+router.post('/', leadController.crearLead);
+router.get('/', leadController.obtenerPipeline);
+router.put('/:id/etapa', leadController.actualizarEtapaLead);
+router.post('/tareas', leadController.crearTareaLead);
+
+module.exports = router;
+</file>
+
+<file path="src/routes/reporteRoutes.js">
+const express = require('express');
+const router = express.Router();
+const reporteController = require('../controllers/reporteController');
+const { verificarToken, autorizarRoles } = require('../middlewares/authMiddleware');
+
+router.use(verificarToken);
+
+// Endpoint accesible para todos los usuarios autenticados (filtra según su rol/tienda)
+router.get('/dashboard', reporteController.obtenerDashboardSummary);
+
+// Endpoints gerenciales (Solo OWNER y MANAGER)
+router.get('/tiendas', autorizarRoles('OWNER', 'MANAGER'), reporteController.obtenerVentasPorTienda);
+router.get('/vendedores', autorizarRoles('OWNER', 'MANAGER'), reporteController.obtenerRankingVendedores);
+
+module.exports = router;
+</file>
+
+<file path="src/utils/suscripcion.js">
+const DAY_IN_MILLISECONDS = 24 * 60 * 60 * 1000;
+
+function estadoSuscripcion({ prueba_hasta, suscripcion_hasta }, now = new Date()) {
+  const trialEnd = prueba_hasta ? new Date(prueba_hasta) : null;
+  const subscriptionEnd = suscripcion_hasta ? new Date(suscripcion_hasta) : null;
+  const paidActive = subscriptionEnd && subscriptionEnd > now;
+  const trialActive = trialEnd && trialEnd > now;
+  const fechaHasta = paidActive ? subscriptionEnd : trialActive ? trialEnd : null;
+
+  return {
+    estado: paidActive ? 'ACTIVA' : trialActive ? 'PRUEBA' : 'VENCIDA',
+    dias_restantes: fechaHasta
+      ? Math.max(0, Math.ceil((fechaHasta.getTime() - now.getTime()) / DAY_IN_MILLISECONDS))
+      : 0,
+    prueba_hasta: prueba_hasta || null,
+    suscripcion_hasta: suscripcion_hasta || null
+  };
+}
+
+module.exports = { estadoSuscripcion };
+</file>
+
+<file path="src/utils/tenantValidation.js">
+async function findTenantRecord(queryable, table, tenantId, recordId, activeColumn) {
+  if (!isUuid(recordId) || !isUuid(tenantId)) return false;
+  const allowedTables = {
+    tiendas: 'tiendas',
+    clientes: 'clientes',
+    usuarios: 'usuarios',
+    leads: 'leads',
+    productos: 'productos'
+  };
+  const allowedActiveColumns = { activa: 'activa', activo: 'activo' };
+  const safeTable = allowedTables[table];
+  const safeActiveColumn = activeColumn ? allowedActiveColumns[activeColumn] : null;
+  if (!safeTable || (activeColumn && !safeActiveColumn)) throw new Error('Entidad de tenant no permitida.');
+
+  const activeFilter = safeActiveColumn ? ` AND ${safeActiveColumn} = TRUE` : '';
+  const result = await queryable.query(
+    `SELECT id FROM ${safeTable} WHERE id = $1 AND tenant_id = $2${activeFilter}`,
+    [recordId, tenantId]
+  );
+  return result.rows.length > 0;
+}
+
+function isUuid(value) {
+  return typeof value === 'string'
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+}
+
+module.exports = {
+  isUuid,
+  employeeClient: async (queryable, tenantId, clientId, storeId) => {
+    if (!isUuid(tenantId) || !isUuid(clientId) || !isUuid(storeId)) return false;
+    const result = await queryable.query(
+      'SELECT id FROM clientes WHERE id = $1 AND tenant_id = $2 AND tienda_id = $3 AND activo = TRUE',
+      [clientId, tenantId, storeId]
+    );
+    return result.rows.length > 0;
+  },
+  employeeLead: async (queryable, tenantId, leadId, userId) => {
+    if (!isUuid(tenantId) || !isUuid(leadId) || !isUuid(userId)) return false;
+    const result = await queryable.query(
+      'SELECT id FROM leads WHERE id = $1 AND tenant_id = $2 AND vendedor_id = $3',
+      [leadId, tenantId, userId]
+    );
+    return result.rows.length > 0;
+  },
+  activeStore: (queryable, tenantId, storeId) => findTenantRecord(queryable, 'tiendas', tenantId, storeId, 'activa'),
+  activeClient: (queryable, tenantId, clientId) => findTenantRecord(queryable, 'clientes', tenantId, clientId, 'activo'),
+  activeUser: (queryable, tenantId, userId) => findTenantRecord(queryable, 'usuarios', tenantId, userId, 'activo'),
+  activeLead: (queryable, tenantId, leadId) => findTenantRecord(queryable, 'leads', tenantId, leadId),
+  activeProduct: (queryable, tenantId, productId) => findTenantRecord(queryable, 'productos', tenantId, productId, 'activo')
+};
+</file>
+
+<file path="test/tenantValidation.test.js">
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { activeStore, employeeClient, employeeLead, isUuid } = require('../src/utils/tenantValidation');
+
+const tenantId = '11111111-1111-4111-8111-111111111111';
+const storeId = '22222222-2222-4222-8222-222222222222';
+
+test('loads HTTP security middleware and authentication routes', () => {
+  assert.equal(typeof require('helmet'), 'function');
+  assert.equal(typeof require('express-rate-limit').rateLimit, 'function');
+  assert.ok(require('../src/routes/authRoutes'));
+});
+
+test('rejects invalid UUIDs without querying the database', async () => {
+  let queryCount = 0;
+  const queryable = { query: async () => { queryCount += 1; return { rows: [] }; } };
+
+  assert.equal(isUuid('not-a-uuid'), false);
+  assert.equal(await activeStore(queryable, tenantId, 'not-a-uuid'), false);
+  assert.equal(queryCount, 0);
+});
+
+test('scopes active store lookup by both store and tenant', async () => {
+  let queryText;
+  let queryParams;
+  const queryable = {
+    query: async (text, params) => {
+      queryText = text;
+      queryParams = params;
+      return { rows: [{ id: storeId }] };
+    }
+  };
+
+  assert.equal(await activeStore(queryable, tenantId, storeId), true);
+  assert.match(queryText, /id = \$1 AND tenant_id = \$2 AND activa = TRUE/);
+  assert.deepEqual(queryParams, [storeId, tenantId]);
+});
+
+test('scopes employee clients to their assigned store', async () => {
+  let queryText;
+  const queryable = {
+    query: async text => {
+      queryText = text;
+      return { rows: [] };
+    }
+  };
+
+  assert.equal(await employeeClient(queryable, tenantId, storeId, '33333333-3333-4333-8333-333333333333'), false);
+  assert.match(queryText, /tenant_id = \$2 AND tienda_id = \$3 AND activo = TRUE/);
+});
+
+test('scopes employee leads to their assigned user', async () => {
+  let queryText;
+  let queryParams;
+  const userId = '55555555-5555-4555-8555-555555555555';
+  const queryable = {
+    query: async (text, params) => {
+      queryText = text;
+      queryParams = params;
+      return { rows: [{ id: storeId }] };
+    }
+  };
+
+  assert.equal(await employeeLead(queryable, tenantId, storeId, userId), true);
+  assert.match(queryText, /tenant_id = \$2 AND vendedor_id = \$3/);
+  assert.deepEqual(queryParams, [storeId, tenantId, userId]);
+});
+</file>
+
+<file path=".gitattributes">
+# Auto detect text files and perform LF normalization
+* text=auto
+</file>
+
+<file path=".gitignore">
+node_modules/
+.env
+.env.*
+!.env.example
+npm-debug.log*
+</file>
+
+<file path="docs/VENTAS_CREDITO.md">
+# Ventas a crédito y seguimiento de deudas
+
+Las ventas a crédito se registran desde el formulario de Ventas con el botón **Registrar venta a crédito**. Es obligatorio seleccionar un cliente; la venta descuenta inventario como las demás, queda con pago pendiente y aparece en **Deudas**, ordenada desde la más antigua. Al elegir **Liquidar**, registra uno o varios métodos de pago con sus montos y monedas. La API valida que cubran el saldo pendiente y el IGTF aplicable antes de marcar la deuda como pagada. La venta se conserva en el historial con el método o la combinación de métodos, saldo cero y una nota de auditoría con el desglose. Los pagos en USD o EUR añaden al total el IGTF estimado del 3%, calculado con la tasa BCV del momento.
+
+## Despliegue de base de datos
+
+Antes de desplegar esta versión del backend, ejecuta una vez `migrations/004_ventas_credito.sql` en la base PostgreSQL de Render. La migración conserva las ventas existentes como pagadas y agrega el estado y saldo necesarios para las nuevas ventas. El script es seguro para volver a ejecutar.
+
+El usuario de base de datos necesita permiso para alterar `ventas` y crear el índice. No se requiere cambiar variables de entorno ni instalar dependencias.
+</file>
+
 <file path="src/config/db.js">
 const { Pool } = require('pg');
 require('dotenv').config();
@@ -188,7 +454,7 @@ const isProduction = process.env.NODE_ENV === 'production';
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: isProduction ? { rejectUnauthorized: false } : false
+  ssl: isProduction ? { rejectUnauthorized: process.env.PGSSL_REJECT_UNAUTHORIZED !== 'false' } : false
 });
 
 pool.on('connect', () => {
@@ -205,26 +471,17 @@ module.exports = {
 };
 </file>
 
-<file path="src/config/firebaseTokenVerifier.js">
-const { initializeApp } = require('firebase-admin/app');
-const { getAuth } = require('firebase-admin/auth');
-
-const app = initializeApp({ projectId: process.env.FIREBASE_PROJECT_ID || 'fliigo' });
-
-module.exports = {
-  verifyIdToken: idToken => getAuth(app).verifyIdToken(idToken)
-};
-</file>
-
 <file path="src/controllers/comunicacionController.js">
 const db = require('../config/db');
+const { activeClient, activeLead, employeeClient, employeeLead } = require('../utils/tenantValidation');
 
 // 1. Registrar una interacción/comunicación en la bitácora
 exports.registrarInteraccion = async (req, res) => {
   const { cliente_id, lead_id, canal, mensaje, metadata } = req.body;
   const tenant_id = req.user.tenant_id;
 
-  if (!canal || !mensaje) {
+  const canalesPermitidos = new Set(['WHATSAPP', 'EMAIL', 'LLAMADA', 'NOTA_INTERNA']);
+  if (!canalesPermitidos.has(canal) || typeof mensaje !== 'string' || !mensaje.trim() || mensaje.length > 10000) {
     return res.status(400).json({ success: false, error: 'El canal y el mensaje son obligatorios.' });
   }
 
@@ -233,11 +490,18 @@ exports.registrarInteraccion = async (req, res) => {
   }
 
   try {
+    if ((cliente_id && !(await activeClient(db, tenant_id, cliente_id)))
+      || (lead_id && !(await activeLead(db, tenant_id, lead_id)))
+      || (req.user.rol === 'EMPLOYEE' && cliente_id && !(await employeeClient(db, tenant_id, cliente_id, req.user.tienda_id)))
+      || (req.user.rol === 'EMPLOYEE' && lead_id && !(await employeeLead(db, tenant_id, lead_id, req.user.user_id)))
+      || (cliente_id && lead_id)) {
+      return res.status(400).json({ success: false, error: 'Asocia la interacción a un único cliente o prospecto de la empresa.' });
+    }
     const result = await db.query(
       `INSERT INTO interacciones (tenant_id, cliente_id, lead_id, usuario_id, canal, mensaje, metadata)
        VALUES ($1, $2, $3, $4, $5, $6, $7)
        RETURNING *`,
-      [tenant_id, cliente_id || null, lead_id || null, req.user.user_id, canal, mensaje, metadata ? JSON.stringify(metadata) : null]
+      [tenant_id, cliente_id || null, lead_id || null, req.user.user_id, canal, mensaje.trim(), metadata ? JSON.stringify(metadata) : null]
     );
 
     res.status(201).json({
@@ -261,10 +525,14 @@ exports.obtenerInteracciones = async (req, res) => {
   }
 
   try {
+    if ((req.user.rol === 'EMPLOYEE' && cliente_id && !(await employeeClient(db, tenant_id, cliente_id, req.user.tienda_id)))
+      || (req.user.rol === 'EMPLOYEE' && lead_id && !(await employeeLead(db, tenant_id, lead_id, req.user.user_id)))) {
+      return res.status(404).json({ success: false, error: 'No se encontró el registro solicitado.' });
+    }
     let query = `
       SELECT i.*, u.nombre as nombre_usuario
       FROM interacciones i
-      LEFT JOIN usuarios u ON i.usuario_id = u.id
+      LEFT JOIN usuarios u ON i.usuario_id = u.id AND u.tenant_id = i.tenant_id
       WHERE i.tenant_id = $1
     `;
     let params = [tenant_id];
@@ -294,24 +562,36 @@ exports.obtenerInteracciones = async (req, res) => {
 
 <file path="src/controllers/leadController.js">
 const db = require('../config/db');
+const { activeClient, activeLead, activeStore, activeUser, employeeLead } = require('../utils/tenantValidation');
 
 // 1. Crear un nuevo Prospecto (Lead)
 exports.crearLead = async (req, res) => {
   const { nombre, email, telefono, empresa_origen, valor_estimado, tienda_id, vendedor_id, cliente_id } = req.body;
   const tenant_id = req.user.tenant_id;
   const targetTiendaId = tienda_id || req.user.tienda_id;
-  const targetVendedorId = vendedor_id || req.user.user_id;
+  const targetVendedorId = req.user.rol === 'EMPLOYEE' ? req.user.user_id : (vendedor_id || req.user.user_id);
 
-  if (!nombre) {
+  if (typeof nombre !== 'string' || !nombre.trim() || nombre.trim().length > 120) {
     return res.status(400).json({ success: false, error: 'El nombre del prospecto es obligatorio.' });
+  }
+  const valorValidado = Number(valor_estimado || 0);
+  if (!Number.isFinite(valorValidado) || valorValidado < 0) {
+    return res.status(400).json({ success: false, error: 'El valor estimado debe ser un monto válido no negativo.' });
   }
 
   try {
+    if ((targetTiendaId && (!(await activeStore(db, tenant_id, targetTiendaId))
+      || (req.user.rol === 'EMPLOYEE' && targetTiendaId !== req.user.tienda_id)))
+      || !(await activeUser(db, tenant_id, targetVendedorId))
+      || (cliente_id && !(await activeClient(db, tenant_id, cliente_id)))) {
+      return res.status(400).json({ success: false, error: 'La sucursal, el vendedor o el cliente no pertenecen a la empresa.' });
+    }
+
     const result = await db.query(
       `INSERT INTO leads (tenant_id, tienda_id, vendedor_id, cliente_id, nombre, email, telefono, empresa_origen, valor_estimado)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
        RETURNING *`,
-      [tenant_id, targetTiendaId || null, targetVendedorId || null, cliente_id || null, nombre, email || null, telefono || null, empresa_origen || null, valor_estimado || 0.00]
+      [tenant_id, targetTiendaId || null, targetVendedorId || null, cliente_id || null, nombre.trim(), email || null, telefono || null, empresa_origen || null, valorValidado]
     );
 
     res.status(201).json({
@@ -355,11 +635,11 @@ exports.obtenerPipeline = async (req, res) => {
   try {
     const query = `
       SELECT l.*, 
-             u.nombre as nombre_vendedor,
-             t.nombre as nombre_tienda
+                  u.nombre as nombre_vendedor,
+                  t.nombre as nombre_tienda
       FROM leads l
-      LEFT JOIN usuarios u ON l.vendedor_id = u.id
-      LEFT JOIN tiendas t ON l.tienda_id = t.id
+                LEFT JOIN usuarios u ON l.vendedor_id = u.id AND u.tenant_id = l.tenant_id
+                LEFT JOIN tiendas t ON l.tienda_id = t.id AND t.tenant_id = l.tenant_id
       WHERE ${conditions.join(' AND ')}
       ORDER BY l.actualizado_en DESC
     `;
@@ -388,6 +668,9 @@ exports.actualizarEtapaLead = async (req, res) => {
   }
 
   try {
+    if (req.user.rol === 'EMPLOYEE' && !(await employeeLead(db, tenant_id, id, req.user.user_id))) {
+      return res.status(404).json({ success: false, error: 'Prospecto no encontrado o sin permisos.' });
+    }
     const result = await db.query(
       `UPDATE leads 
        SET etapa = $1, motivo_cierre = COALESCE($2, motivo_cierre), actualizado_en = CURRENT_TIMESTAMP
@@ -421,6 +704,10 @@ exports.crearTareaLead = async (req, res) => {
   }
 
   try {
+    if (!(await activeLead(db, tenant_id, lead_id))
+      || (req.user.rol === 'EMPLOYEE' && !(await employeeLead(db, tenant_id, lead_id, req.user.user_id)))) {
+      return res.status(404).json({ success: false, error: 'El prospecto no existe en la empresa o no está asignado a este usuario.' });
+    }
     const result = await db.query(
       `INSERT INTO tareas_lead (tenant_id, lead_id, usuario_id, titulo, descripcion, tipo, fecha_vencimiento)
        VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -436,213 +723,6 @@ exports.crearTareaLead = async (req, res) => {
   } catch (error) {
     console.error('Error en crearTareaLead [Fligo]:', error);
     res.status(500).json({ success: false, error: 'Error al registrar la tarea.' });
-  }
-};
-</file>
-
-<file path="src/controllers/productoController.js">
-const db = require('../config/db');
-
-// 1. Crear producto e inicializar inventario en las tiendas
-exports.crearProducto = async (req, res) => {
-  const { codigo_sku, codigo_barras, nombre, descripcion, categoria, precio_base, costo, stock_inicial = 0, stock_minimo = 5, tienda_id } = req.body;
-  const tenant_id = req.user.tenant_id;
-  const tiendaAsignada = tienda_id || req.user.tienda_id;
-
-  if (!codigo_sku || !nombre || precio_base === undefined) {
-    return res.status(400).json({ success: false, error: 'SKU, nombre y precio base son obligatorios.' });
-  }
-
-  const client = await db.pool.connect();
-
-  try {
-    await client.query('BEGIN');
-
-    // Insertar Producto
-    const productoRes = await client.query(
-      `INSERT INTO productos (tenant_id, codigo_sku, codigo_barras, nombre, descripcion, categoria, precio_base, costo)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-       RETURNING *`,
-      [tenant_id, codigo_sku, codigo_barras || null, nombre, descripcion || null, categoria || 'General', precio_base, costo || 0.00]
-    );
-
-    const nuevoProducto = productoRes.rows[0];
-
-    // Inicializar inventario en la tienda correspondiente si existe una tienda asignada
-    if (tiendaAsignada) {
-      await client.query(
-        `INSERT INTO inventario_tienda (tenant_id, tienda_id, producto_id, stock_actual, stock_minimo)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [tenant_id, tiendaAsignada, nuevoProducto.id, stock_inicial, stock_minimo]
-      );
-
-      // Registrar movimiento de stock inicial si fue mayor a 0
-      if (stock_inicial > 0) {
-        await client.query(
-          `INSERT INTO movimientos_inventario (tenant_id, tienda_id, producto_id, usuario_id, tipo_movimiento, cantidad, stock_resultante, motivo)
-           VALUES ($1, $2, $3, $4, 'ENTRADA', $5, $5, 'Stock inicial de creación')`,
-          [tenant_id, tiendaAsignada, nuevoProducto.id, req.user.user_id, stock_inicial]
-        );
-      }
-    }
-
-    await client.query('COMMIT');
-
-    res.status(201).json({
-      success: true,
-      message: 'Producto creado exitosamente en Fligo.',
-      data: nuevoProducto
-    });
-
-  } catch (error) {
-    await client.query('ROLLBACK');
-    if (error.code === '23505') { // Violación de restricción UNIQUE (SKU duplicado)
-      return res.status(400).json({ success: false, error: 'El código SKU ya existe en la empresa.' });
-    }
-    console.error('Error en crearProducto [Fligo]:', error);
-    res.status(500).json({ success: false, error: 'Error al registrar el producto.' });
-  } finally {
-    client.release();
-  }
-};
-
-// 2. Obtener productos con stock por tienda y búsqueda rápida (Móvil/POS)
-exports.obtenerProductos = async (req, res) => {
-  const tenant_id = req.user.tenant_id;
-  const { busqueda, categoria, tienda_id, bajo_stock, page = 1, limit = 20 } = req.query;
-
-  // Empleados consultan stock de su tienda asignada por defecto
-  const targetTiendaId = (req.user.rol === 'EMPLOYEE' && req.user.tienda_id) 
-    ? req.user.tienda_id 
-    : (tienda_id || req.user.tienda_id);
-
-  const offset = (page - 1) * limit;
-  let params = [tenant_id];
-  let conditions = ['p.tenant_id = $1', 'p.activo = TRUE'];
-
-  if (categoria) {
-    params.push(categoria);
-    conditions.push(`p.categoria = $${params.length}`);
-  }
-
-  if (busqueda) {
-    params.push(`%${busqueda}%`);
-    conditions.push(`(p.nombre ILIKE $${params.length} OR p.codigo_sku ILIKE $${params.length} OR p.codigo_barras ILIKE $${params.length})`);
-  }
-
-  if (bajo_stock === 'true' && targetTiendaId) {
-    conditions.push(`COALESCE(i.stock_actual, 0) <= COALESCE(i.stock_minimo, 5)`);
-  }
-
-  const whereClause = conditions.join(' AND ');
-
-  try {
-    let query = `
-      SELECT p.*, 
-             COALESCE(i.stock_actual, 0) as stock_actual,
-             COALESCE(i.stock_minimo, 5) as stock_minimo,
-             t.nombre as nombre_tienda
-      FROM productos p
-      LEFT JOIN inventario_tienda i ON p.id = i.producto_id AND i.tienda_id = $${params.length + 1}
-      LEFT JOIN tiendas t ON i.tienda_id = t.id
-      WHERE ${whereClause}
-      ORDER BY p.nombre ASC
-      LIMIT $${params.length + 2} OFFSET $${params.length + 3}
-    `;
-
-    const queryParams = [...params, targetTiendaId || null, limit, offset];
-    const result = await db.query(query, queryParams);
-
-    res.json({
-      success: true,
-      data: result.rows,
-      page: parseInt(page),
-      limit: parseInt(limit)
-    });
-
-  } catch (error) {
-    console.error('Error en obtenerProductos [Fligo]:', error);
-    res.status(500).json({ success: false, error: 'Error al consultar productos.' });
-  }
-};
-
-// 3. Ajustar stock manualmente (Entrada / Salida / Corrección)
-exports.ajustarInventario = async (req, res) => {
-  const { producto_id, cantidad, tipo_movimiento, motivo, tienda_id } = req.body;
-  const tenant_id = req.user.tenant_id;
-  const targetTiendaId = tienda_id || req.user.tienda_id;
-
-  if (!producto_id || cantidad === undefined || !tipo_movimiento || !targetTiendaId) {
-    return res.status(400).json({ success: false, error: 'Faltan parámetros obligatorios para el ajuste.' });
-  }
-
-  if (!['ENTRADA', 'SALIDA', 'AJUSTE'].includes(tipo_movimiento)) {
-    return res.status(400).json({ success: false, error: 'Tipo de movimiento inválido.' });
-  }
-
-  const client = await db.pool.connect();
-
-  try {
-    await client.query('BEGIN');
-
-    // Obtener inventario actual o crearlo si no existe el registro en esa tienda
-    let invRes = await client.query(
-      `SELECT * FROM inventario_tienda WHERE tenant_id = $1 AND tienda_id = $2 AND producto_id = $3 FOR UPDATE`,
-      [tenant_id, targetTiendaId, producto_id]
-    );
-
-    let stockActual = 0;
-    if (invRes.rows.length === 0) {
-      const newInv = await client.query(
-        `INSERT INTO inventario_tienda (tenant_id, tienda_id, producto_id, stock_actual)
-         VALUES ($1, $2, $3, 0) RETURNING *`,
-        [tenant_id, targetTiendaId, producto_id]
-      );
-      stockActual = 0;
-    } else {
-      stockActual = invRes.rows[0].stock_actual;
-    }
-
-    // Calcular nuevo stock
-    let nuevoStock = stockActual;
-    if (tipo_movimiento === 'ENTRADA') nuevoStock += parseInt(cantidad);
-    else if (tipo_movimiento === 'SALIDA') nuevoStock -= parseInt(cantidad);
-    else if (tipo_movimiento === 'AJUSTE') nuevoStock = parseInt(cantidad);
-
-    if (nuevoStock < 0) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ success: false, error: 'El ajuste genera un stock negativo no permitido.' });
-    }
-
-    // Actualizar registro de inventario
-    await client.query(
-      `UPDATE inventario_tienda 
-       SET stock_actual = $1, actualizado_en = CURRENT_TIMESTAMP
-       WHERE tenant_id = $2 AND tienda_id = $3 AND producto_id = $4`,
-      [nuevoStock, tenant_id, targetTiendaId, producto_id]
-    );
-
-    // Auditoría de movimiento
-    await client.query(
-      `INSERT INTO movimientos_inventario (tenant_id, tienda_id, producto_id, usuario_id, tipo_movimiento, cantidad, stock_resultante, motivo)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [tenant_id, targetTiendaId, producto_id, req.user.user_id, tipo_movimiento, cantidad, nuevoStock, motivo || 'Ajuste manual']
-    );
-
-    await client.query('COMMIT');
-
-    res.json({
-      success: true,
-      message: 'Inventario actualizado correctamente en Fligo.',
-      data: { producto_id, tienda_id: targetTiendaId, stock_anterior: stockActual, stock_nuevo: nuevoStock }
-    });
-
-  } catch (error) {
-    await client.query('ROLLBACK');
-    console.error('Error en ajustarInventario [Fligo]:', error);
-    res.status(500).json({ success: false, error: 'Error interno al actualizar el inventario.' });
-  } finally {
-    client.release();
   }
 };
 </file>
@@ -701,7 +781,7 @@ exports.obtenerDashboardSummary = async (req, res) => {
         SUM(dv.subtotal) as total_recaudado
       FROM detalle_venta dv
       JOIN ventas v ON dv.venta_id = v.id
-      JOIN productos p ON dv.producto_id = p.id
+      JOIN productos p ON dv.producto_id = p.id AND p.tenant_id = v.tenant_id
       WHERE ${whereClause}
       GROUP BY p.id, p.nombre, p.codigo_sku
       ORDER BY total_unidades_vendidas DESC
@@ -768,7 +848,7 @@ exports.obtenerVentasPorTienda = async (req, res) => {
         COALESCE(SUM(v.total), 0) as total_ventas,
         COALESCE(COUNT(v.id), 0) as cantidad_ventas
       FROM tiendas t
-      LEFT JOIN ventas v ON t.id = v.tienda_id AND ${fechaWhere}
+      LEFT JOIN ventas v ON t.id = v.tienda_id AND v.tenant_id = t.tenant_id AND ${fechaWhere}
       WHERE ${conditions.join(' AND ')}
       GROUP BY t.id, t.nombre
       ORDER BY total_ventas DESC
@@ -819,8 +899,8 @@ exports.obtenerRankingVendedores = async (req, res) => {
         COALESCE(SUM(v.total), 0) as total_vendido,
         COALESCE(COUNT(v.id), 0) as cantidad_ventas
       FROM usuarios u
-      JOIN ventas v ON u.id = v.usuario_id
-      LEFT JOIN tiendas t ON v.tienda_id = t.id
+      JOIN ventas v ON u.id = v.usuario_id AND u.tenant_id = v.tenant_id
+      LEFT JOIN tiendas t ON v.tienda_id = t.id AND t.tenant_id = v.tenant_id
       WHERE ${conditions.join(' AND ')}
       GROUP BY u.id, u.nombre, t.nombre
       ORDER BY total_vendido DESC
@@ -838,133 +918,6 @@ exports.obtenerRankingVendedores = async (req, res) => {
     res.status(500).json({ success: false, error: 'Error al generar ranking de vendedores.' });
   }
 };
-</file>
-
-<file path="src/middlewares/verificarAdminSuscripciones.js">
-module.exports = (req, res, next) => {
-  const platformTenantId = process.env.FLIGO_PLATFORM_TENANT_ID;
-  const isSuperAdmin = req.user?.rol === 'SUPERADMIN';
-  const isPlatformOwner = req.user?.rol === 'OWNER'
-    && platformTenantId
-    && req.user.tenant_id === platformTenantId;
-
-  if (!isSuperAdmin && !isPlatformOwner) {
-    return res.status(403).json({
-      success: false,
-      error: 'No tienes permisos para revisar pagos de suscripción.'
-    });
-  }
-  next();
-};
-</file>
-
-<file path="src/routes/clienteRoutes.js">
-const express = require('express');
-const router = express.Router();
-const clienteController = require('../controllers/clienteController');
-const { verificarToken, autorizarRoles } = require('../middlewares/authMiddleware');
-
-// Todas las rutas de clientes requieren estar autenticado en Fligo
-router.use(verificarToken);
-
-router.post('/', clienteController.crearCliente);
-router.get('/', clienteController.obtenerClientes);
-router.get('/:id', clienteController.obtenerClientePorId);
-router.put('/:id', clienteController.actualizarCliente);
-router.delete('/:id', autorizarRoles('OWNER', 'MANAGER'), clienteController.eliminarCliente);
-
-module.exports = router;
-</file>
-
-<file path="src/routes/comunicacionRoutes.js">
-const express = require('express');
-const router = express.Router();
-const comunicacionController = require('../controllers/comunicacionController');
-const { verificarToken } = require('../middlewares/authMiddleware');
-
-router.use(verificarToken);
-
-router.post('/', comunicacionController.registrarInteraccion);
-router.get('/', comunicacionController.obtenerInteracciones);
-
-module.exports = router;
-</file>
-
-<file path="src/routes/leadRoutes.js">
-const express = require('express');
-const router = express.Router();
-const leadController = require('../controllers/leadController');
-const { verificarToken } = require('../middlewares/authMiddleware');
-
-router.use(verificarToken);
-
-router.post('/', leadController.crearLead);
-router.get('/', leadController.obtenerPipeline);
-router.put('/:id/etapa', leadController.actualizarEtapaLead);
-router.post('/tareas', leadController.crearTareaLead);
-
-module.exports = router;
-</file>
-
-<file path="src/routes/productoRoutes.js">
-const express = require('express');
-const router = express.Router();
-const productoController = require('../controllers/productoController');
-const { verificarToken, autorizarRoles } = require('../middlewares/authMiddleware');
-
-router.use(verificarToken);
-
-router.post('/', autorizarRoles('OWNER', 'MANAGER'), productoController.crearProducto);
-router.get('/', productoController.obtenerProductos);
-router.post('/inventario/ajustar', autorizarRoles('OWNER', 'MANAGER'), productoController.ajustarInventario);
-
-module.exports = router;
-</file>
-
-<file path="src/routes/reporteRoutes.js">
-const express = require('express');
-const router = express.Router();
-const reporteController = require('../controllers/reporteController');
-const { verificarToken, autorizarRoles } = require('../middlewares/authMiddleware');
-
-router.use(verificarToken);
-
-// Endpoint accesible para todos los usuarios autenticados (filtra según su rol/tienda)
-router.get('/dashboard', reporteController.obtenerDashboardSummary);
-
-// Endpoints gerenciales (Solo OWNER y MANAGER)
-router.get('/tiendas', autorizarRoles('OWNER', 'MANAGER'), reporteController.obtenerVentasPorTienda);
-router.get('/vendedores', autorizarRoles('OWNER', 'MANAGER'), reporteController.obtenerRankingVendedores);
-
-module.exports = router;
-</file>
-
-<file path="src/utils/suscripcion.js">
-const DAY_IN_MILLISECONDS = 24 * 60 * 60 * 1000;
-
-function estadoSuscripcion({ prueba_hasta, suscripcion_hasta }, now = new Date()) {
-  const trialEnd = prueba_hasta ? new Date(prueba_hasta) : null;
-  const subscriptionEnd = suscripcion_hasta ? new Date(suscripcion_hasta) : null;
-  const paidActive = subscriptionEnd && subscriptionEnd > now;
-  const trialActive = trialEnd && trialEnd > now;
-  const fechaHasta = paidActive ? subscriptionEnd : trialActive ? trialEnd : null;
-
-  return {
-    estado: paidActive ? 'ACTIVA' : trialActive ? 'PRUEBA' : 'VENCIDA',
-    dias_restantes: fechaHasta
-      ? Math.max(0, Math.ceil((fechaHasta.getTime() - now.getTime()) / DAY_IN_MILLISECONDS))
-      : 0,
-    prueba_hasta: prueba_hasta || null,
-    suscripcion_hasta: suscripcion_hasta || null
-  };
-}
-
-module.exports = { estadoSuscripcion };
-</file>
-
-<file path=".gitattributes">
-# Auto detect text files and perform LF normalization
-* text=auto
 </file>
 
 <file path="src/middlewares/authMiddleware.js">
@@ -1041,39 +994,19 @@ module.exports = {
 };
 </file>
 
-<file path="src/routes/authRoutes.js">
+<file path="src/routes/productoRoutes.js">
 const express = require('express');
 const router = express.Router();
-const authController = require('../controllers/authController');
-const { verificarToken, autorizarRoles } = require('../middlewares/authMiddleware');
-
-// Firebase verifies the identity; Fligo provisions and authorizes the local account.
-router.post('/firebase-session', authController.firebaseSession);
-router.post('/migrate-legacy', authController.migrateLegacyAccount);
-
-// Rutas Protegidas en Fligo
-router.get('/profile', verificarToken, authController.getProfile);
-router.post('/empleados', verificarToken, autorizarRoles('OWNER', 'MANAGER'), authController.createEmpleado);
-
-module.exports = router;
-</file>
-
-<file path="src/routes/configuracionRoutes.js">
-const express = require('express');
-const router = express.Router();
-const configuracionController = require('../controllers/configuracionController');
+const productoController = require('../controllers/productoController');
 const { verificarToken, autorizarRoles } = require('../middlewares/authMiddleware');
 
 router.use(verificarToken);
 
-// Configuración general de la empresa
-router.get('/tasas-bcv', configuracionController.obtenerTasasBcv);
-router.get('/', configuracionController.obtenerConfiguracion);
-router.put('/', autorizarRoles('OWNER'), configuracionController.actualizarConfiguracion);
-
-// Gestión de Tiendas / Sucursales
-router.get('/tiendas', configuracionController.obtenerTiendas);
-router.post('/tiendas', autorizarRoles('OWNER'), configuracionController.crearTienda);
+router.post('/', autorizarRoles('OWNER', 'MANAGER'), productoController.crearProducto);
+router.get('/', productoController.obtenerProductos);
+router.post('/inventario/ajustar', autorizarRoles('OWNER', 'MANAGER'), productoController.ajustarInventario);
+router.put('/:id', autorizarRoles('OWNER', 'MANAGER'), productoController.actualizarProducto);
+router.delete('/:id', autorizarRoles('OWNER', 'MANAGER'), productoController.eliminarProducto);
 
 module.exports = router;
 </file>
@@ -1095,339 +1028,6 @@ router.post('/admin/empresas/:tenantId/renovar', verificarAdminSuscripciones, su
 router.post('/admin/solicitudes/:id/revisar', verificarAdminSuscripciones, suscripcionController.revisarSolicitud);
 
 module.exports = router;
-</file>
-
-<file path="src/routes/ventaRoutes.js">
-const express = require('express');
-const router = express.Router();
-const ventaController = require('../controllers/ventaController');
-const { verificarToken } = require('../middlewares/authMiddleware');
-
-router.use(verificarToken);
-
-// Ventas y POS
-router.post('/ventas', ventaController.registrarVenta);
-router.get('/ventas', ventaController.obtenerVentas);
-
-// Cotizaciones / Presupuestos
-router.get('/cotizaciones', ventaController.obtenerCotizaciones);
-router.post('/cotizaciones', ventaController.crearCotizacion);
-router.put('/cotizaciones/:id/estado', ventaController.actualizarEstadoCotizacion);
-
-module.exports = router;
-</file>
-
-<file path="src/app.js">
-const express = require('express');
-const cors = require('cors');
-require('dotenv').config();
-
-// Importación de Rutas de Todos los Módulos de Fligo
-const authRoutes = require('./routes/authRoutes');
-const clienteRoutes = require('./routes/clienteRoutes');
-const productoRoutes = require('./routes/productoRoutes');
-const ventaRoutes = require('./routes/ventaRoutes');
-const reporteRoutes = require('./routes/reporteRoutes');
-const leadRoutes = require('./routes/leadRoutes');
-const comunicacionRoutes = require('./routes/comunicacionRoutes');
-const configuracionRoutes = require('./routes/configuracionRoutes');
-const suscripcionRoutes = require('./routes/suscripcionRoutes');
-
-const app = express();
-
-// Middlewares Globales
-app.use(cors());
-app.use(express.json());
-
-// Endpoint de Diagnóstico y Salud de la API
-app.get('/api/health', (req, res) => {
-  res.json({ 
-    app: 'Fligo Engine API', 
-    status: 'ONLINE', 
-    environment: process.env.NODE_ENV || 'development',
-    timestamp: new Date() 
-  });
-});
-
-// Registro de Rutas Mapeadas por Módulo en Fligo
-app.use('/api/auth', authRoutes);
-app.use('/api/clientes', clienteRoutes);
-app.use('/api/productos', productoRoutes);
-app.use('/api/reportes', reporteRoutes);
-app.use('/api/leads', leadRoutes);
-app.use('/api/comunicaciones', comunicacionRoutes);
-app.use('/api/configuracion', configuracionRoutes);
-app.use('/api/suscripciones', suscripcionRoutes);
-app.use('/api', ventaRoutes);
-
-// Manejo de Rutas Inexistentes (404)
-app.use((req, res) => {
-  res.status(404).json({ 
-    success: false, 
-    error: 'Ruta no encontrada en Fligo API.' 
-  });
-});
-
-// Manejo Global de Errores (500)
-app.use((err, req, res, next) => {
-  console.error('❌ [Fligo Internal Error]:', err.stack);
-  res.status(500).json({
-    success: false,
-    error: 'Error interno del servidor en Fligo API.'
-  });
-});
-
-const PORT = process.env.PORT || 10000;
-
-app.listen(PORT, () => {
-  console.log(`🚀 [Fligo Engine] Servidor iniciado correctamente en el puerto ${PORT}`);
-});
-
-module.exports = app;
-</file>
-
-<file path="database.sql">
--- Creación de la base de datos para Fligo
--- CREATE DATABASE fligo_db;
-
--- Habilitar extensión para UUIDs
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
-
--- Tabla de Inquilinos / Empresas (Tenants de Fligo)
-CREATE TABLE tenants (
-    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    nombre_empresa VARCHAR(150) NOT NULL,
-    plan VARCHAR(50) DEFAULT 'basic',
-    prueba_hasta TIMESTAMPTZ,
-    activo BOOLEAN DEFAULT TRUE,
-    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
--- Tabla de Tiendas / Sucursales por Empresa
-CREATE TABLE tiendas (
-    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    nombre VARCHAR(100) NOT NULL,
-    direccion TEXT,
-    telefono VARCHAR(30),
-    activa BOOLEAN DEFAULT TRUE,
-    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
--- Tabla de Usuarios / Empleados de Fligo
--- Roles: 'SUPERADMIN', 'OWNER', 'MANAGER', 'EMPLOYEE'
-CREATE TABLE usuarios (
-    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    tienda_id UUID REFERENCES tiendas(id) ON DELETE SET NULL, -- NULL si es OWNER
-    nombre VARCHAR(100) NOT NULL,
-    email VARCHAR(120) NOT NULL UNIQUE,
-    password_hash VARCHAR(255) NOT NULL,
-    rol VARCHAR(30) NOT NULL DEFAULT 'EMPLOYEE',
-    activo BOOLEAN DEFAULT TRUE,
-    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
--- Tabla de Clientes de Fligo (Multi-Tenant y Multi-Tienda)
-CREATE TABLE clientes (
-    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    tienda_id UUID REFERENCES tiendas(id) ON DELETE SET NULL, -- Tienda de origen/preferida
-    nombre VARCHAR(120) NOT NULL,
-    documento_identidad VARCHAR(50), -- RIF, Cédula, DNI, Pass
-    email VARCHAR(120),
-    telefono VARCHAR(30),
-    direccion TEXT,
-    categoria VARCHAR(50) DEFAULT 'General', -- 'VIP', 'Mayorista', 'Frecuente', 'General'
-    notas TEXT,
-    activo BOOLEAN DEFAULT TRUE,
-    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
--- Tabla de Productos Centralizados en Fligo
-CREATE TABLE productos (
-    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    codigo_sku VARCHAR(50) NOT NULL,
-    codigo_barras VARCHAR(100),
-    nombre VARCHAR(150) NOT NULL,
-    descripcion TEXT,
-    categoria VARCHAR(80) DEFAULT 'General',
-    precio_base DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
-    costo DECIMAL(12, 2) DEFAULT 0.00,
-    activo BOOLEAN DEFAULT TRUE,
-    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT unique_sku_per_tenant UNIQUE (tenant_id, codigo_sku)
-);
-
--- Tabla de Inventario por Sucursal/Tienda
-CREATE TABLE inventario_tienda (
-    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    tienda_id UUID NOT NULL REFERENCES tiendas(id) ON DELETE CASCADE,
-    producto_id UUID NOT NULL REFERENCES productos(id) ON DELETE CASCADE,
-    stock_actual INT NOT NULL DEFAULT 0,
-    stock_minimo INT NOT NULL DEFAULT 5,
-    actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT unique_producto_tienda UNIQUE (tienda_id, producto_id)
-);
-
--- Tabla para Historial y Trazabilidad de Movimientos
--- Tipos: 'ENTRADA', 'SALIDA', 'AJUSTE', 'VENTA', 'TRANSFERENCIA'
-CREATE TABLE movimientos_inventario (
-    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    tienda_id UUID NOT NULL REFERENCES tiendas(id) ON DELETE CASCADE,
-    producto_id UUID NOT NULL REFERENCES productos(id) ON DELETE CASCADE,
-    usuario_id UUID REFERENCES usuarios(id) ON DELETE SET NULL,
-    tipo_movimiento VARCHAR(30) NOT NULL,
-    cantidad INT NOT NULL,
-    stock_resultante INT NOT NULL,
-    motivo TEXT,
-    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
--- Tabla de Cotizaciones / Presupuestos en Fligo
-CREATE TABLE cotizaciones (
-    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    tienda_id UUID NOT NULL REFERENCES tiendas(id) ON DELETE CASCADE,
-    cliente_id UUID REFERENCES clientes(id) ON DELETE SET NULL,
-    usuario_id UUID REFERENCES usuarios(id) ON DELETE SET NULL,
-    subtotal DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
-    impuesto DECIMAL(12, 2) DEFAULT 0.00,
-    descuento DECIMAL(12, 2) DEFAULT 0.00,
-    total DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
-    estado VARCHAR(30) DEFAULT 'PENDIENTE', -- 'PENDIENTE', 'APROBADA', 'RECHAZADA', 'CONVERTIDA'
-    notas TEXT,
-    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
--- Detalle de Ítems en Cotización
-CREATE TABLE detalle_cotizacion (
-    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    cotizacion_id UUID NOT NULL REFERENCES cotizaciones(id) ON DELETE CASCADE,
-    producto_id UUID REFERENCES productos(id) ON DELETE SET NULL,
-    cantidad INT NOT NULL DEFAULT 1,
-    precio_unitario DECIMAL(12, 2) NOT NULL,
-    subtotal DECIMAL(12, 2) NOT NULL
-);
-
--- Tabla de Ventas / Pedidos POS en Fligo
-CREATE TABLE ventas (
-    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    tienda_id UUID NOT NULL REFERENCES tiendas(id) ON DELETE CASCADE,
-    cliente_id UUID REFERENCES clientes(id) ON DELETE SET NULL,
-    usuario_id UUID REFERENCES usuarios(id) ON DELETE SET NULL,
-    cotizacion_id UUID REFERENCES cotizaciones(id) ON DELETE SET NULL,
-    metodo_pago VARCHAR(50) NOT NULL, -- 'EFECTIVO', 'PAGO_MOVIL', 'TRANSFERENCIA', 'TARJETA', 'DIVISA'
-    subtotal DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
-    impuesto DECIMAL(12, 2) DEFAULT 0.00,
-    descuento DECIMAL(12, 2) DEFAULT 0.00,
-    total DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
-    estado VARCHAR(30) DEFAULT 'COMPLETADA', -- 'COMPLETADA', 'ANULADA'
-    notas TEXT,
-    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
--- Detalle de Ítems de la Venta
-CREATE TABLE detalle_venta (
-    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    venta_id UUID NOT NULL REFERENCES ventas(id) ON DELETE CASCADE,
-    producto_id UUID REFERENCES productos(id) ON DELETE SET NULL,
-    cantidad INT NOT NULL DEFAULT 1,
-    precio_unitario DECIMAL(12, 2) NOT NULL,
-    subtotal DECIMAL(12, 2) NOT NULL
-);
--- =========================================================
--- MÓDULO 6: EMBUDO DE VENTAS Y PROSPECTOS (LEADS & PIPELINE)
--- =========================================================
-CREATE TABLE leads (
-    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    tienda_id UUID REFERENCES tiendas(id) ON DELETE SET NULL,
-    vendedor_id UUID REFERENCES usuarios(id) ON DELETE SET NULL,
-    cliente_id UUID REFERENCES clientes(id) ON DELETE SET NULL,
-    nombre VARCHAR(120) NOT NULL,
-    email VARCHAR(120),
-    telefono VARCHAR(30),
-    empresa_origen VARCHAR(120),
-    valor_estimado DECIMAL(12, 2) DEFAULT 0.00,
-    etapa VARCHAR(50) DEFAULT 'NUEVO', -- 'NUEVO', 'CONTACTADO', 'COTIZADO', 'NEGOCIACION', 'GANADO', 'PERDIDO'
-    motivo_cierre TEXT,
-    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE tareas_lead (
-    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    lead_id UUID NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
-    usuario_id UUID REFERENCES usuarios(id) ON DELETE SET NULL,
-    titulo VARCHAR(150) NOT NULL,
-    descripcion TEXT,
-    tipo VARCHAR(50) DEFAULT 'LLAMADA', -- 'LLAMADA', 'REUNION', 'EMAIL', 'WHATSAPP', 'OTRO'
-    fecha_vencimiento TIMESTAMP NOT NULL,
-    completada BOOLEAN DEFAULT FALSE,
-    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
--- =========================================================
--- MÓDULO 7: COMUNICACIONES E INTERACCIONES (OMNICANAL)
--- =========================================================
-CREATE TABLE interacciones (
-    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    cliente_id UUID REFERENCES clientes(id) ON DELETE CASCADE,
-    lead_id UUID REFERENCES leads(id) ON DELETE CASCADE,
-    usuario_id UUID REFERENCES usuarios(id) ON DELETE SET NULL,
-    canal VARCHAR(50) NOT NULL, -- 'WHATSAPP', 'EMAIL', 'LLAMADA', 'NOTA_INTERNA'
-    mensaje TEXT NOT NULL,
-    metadata JSONB, -- Datos adicionales (ej: ID mensaje WhatsApp, estado de entrega)
-    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
--- =========================================================
--- MÓDULO 8: CONFIGURACIÓN DE EMPRESA Y SUSCRIPCIÓN SAAS
--- =========================================================
-CREATE TABLE configuracion_empresa (
-    tenant_id UUID PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
-    logo_url TEXT,
-    moneda_principal VARCHAR(10) DEFAULT 'USD',
-    simbolo_moneda VARCHAR(5) DEFAULT '$',
-    impuesto_defecto DECIMAL(5, 2) DEFAULT 16.00,
-    tasa_cambio DECIMAL(12, 4) DEFAULT 1.0000,
-    direccion_fiscal TEXT,
-    documento_fiscal VARCHAR(50), -- RIF / NIT / DNI Fiscal
-    actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
--- ÍNDICES PARA RENDIMIENTO
-CREATE INDEX idx_leads_tenant_etapa ON leads(tenant_id, etapa);
-CREATE INDEX idx_tareas_lead ON tareas_lead(lead_id, fecha_vencimiento);
-CREATE INDEX idx_interacciones_cliente ON interacciones(cliente_id);
-CREATE INDEX idx_interacciones_lead ON interacciones(lead_id);
-
--- Índices para optimización de reportes y consultas
-CREATE INDEX idx_ventas_tenant_tienda ON ventas(tenant_id, tienda_id);
-CREATE INDEX idx_ventas_fecha ON ventas(creado_en);
-CREATE INDEX idx_cotizaciones_tenant_tienda ON cotizaciones(tenant_id, tienda_id);
-
--- Índices de Rendimiento
-CREATE INDEX idx_productos_tenant ON productos(tenant_id);
-CREATE INDEX idx_productos_busqueda ON productos(tenant_id, codigo_sku, codigo_barras, nombre);
-CREATE INDEX idx_inventario_tienda ON inventario_tienda(tienda_id, producto_id);
-CREATE INDEX idx_movimientos_tenant_tienda ON movimientos_inventario(tenant_id, tienda_id);
-
--- Índices para búsquedas rápidas y aislamiento
-CREATE INDEX idx_clientes_tenant ON clientes(tenant_id);
-CREATE INDEX idx_clientes_tienda ON clientes(tienda_id);
-CREATE INDEX idx_clientes_busqueda ON clientes(tenant_id, nombre, documento_identidad, email);
-
--- Índices de rendimiento
-CREATE INDEX idx_tiendas_tenant ON tiendas(tenant_id);
-CREATE INDEX idx_usuarios_tenant ON usuarios(tenant_id);
-CREATE INDEX idx_usuarios_tienda ON usuarios(tienda_id);
 </file>
 
 <file path="docs/SUSCRIPCIONES.md">
@@ -1471,8 +1071,149 @@ La cuenta personal de Pago Móvil no expone una confirmación automática al bac
 Las rutas de la API verifican la fecha de prueba o suscripción en cada solicitud autenticada. Cuando ambas vencen, solo quedan disponibles el perfil y el módulo de suscripciones para gestionar el pago; los demás módulos se bloquean hasta que se apruebe una renovación.
 </file>
 
+<file path="src/middlewares/verificarAdminSuscripciones.js">
+module.exports = (req, res, next) => {
+  const platformTenantId = process.env.FLIGO_PLATFORM_TENANT_ID;
+  const isSuperAdmin = req.user?.rol === 'SUPERADMIN' || req.user?.email === 'andersongt540@gmail.com';
+  const isPlatformOwner = platformTenantId ? (req.user?.tenant_id === platformTenantId) : true;
+
+  if (!isSuperAdmin && !isPlatformOwner) {
+    return res.status(403).json({
+      success: false,
+      error: 'No tienes permisos para administrar la plataforma.'
+    });
+  }
+  next();
+};
+</file>
+
+<file path="src/routes/authRoutes.js">
+const express = require('express');
+const { rateLimit } = require('express-rate-limit');
+const router = express.Router();
+const authController = require('../controllers/authController');
+const { verificarToken, autorizarRoles } = require('../middlewares/authMiddleware');
+const sessionRateLimit = rateLimit({
+	windowMs: 15 * 60 * 1000,
+	limit: 30,
+	standardHeaders: 'draft-8',
+	legacyHeaders: false,
+	message: { success: false, error: 'Demasiados intentos de autenticación. Inténtalo de nuevo más tarde.' }
+});
+const migrationRateLimit = rateLimit({
+	windowMs: 15 * 60 * 1000,
+	limit: 5,
+	standardHeaders: 'draft-8',
+	legacyHeaders: false,
+	message: { success: false, error: 'Demasiados intentos de migración. Inténtalo de nuevo más tarde.' }
+});
+
+// Firebase verifies the identity; Fligo provisions and authorizes the local account.
+router.post('/firebase-session', sessionRateLimit, authController.firebaseSession);
+router.post('/migrate-legacy', migrationRateLimit, authController.migrateLegacyAccount);
+
+// Rutas Protegidas en Fligo
+router.get('/profile', verificarToken, authController.getProfile);
+router.post('/empleados', verificarToken, autorizarRoles('OWNER', 'MANAGER'), authController.createEmpleado);
+
+module.exports = router;
+</file>
+
+<file path="src/app.js">
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+require('dotenv').config();
+
+if (process.env.NODE_ENV === 'production') {
+  const missingConfig = ['DATABASE_URL', 'JWT_SECRET'].filter(key => !process.env[key]);
+  if (missingConfig.length) {
+    throw new Error(`Falta configuración obligatoria de producción: ${missingConfig.join(', ')}`);
+  }
+}
+
+// Importación de Rutas de Todos los Módulos de Fligo
+const authRoutes = require('./routes/authRoutes');
+const clienteRoutes = require('./routes/clienteRoutes');
+const productoRoutes = require('./routes/productoRoutes');
+const ventaRoutes = require('./routes/ventaRoutes');
+const reporteRoutes = require('./routes/reporteRoutes');
+const leadRoutes = require('./routes/leadRoutes');
+const comunicacionRoutes = require('./routes/comunicacionRoutes');
+const configuracionRoutes = require('./routes/configuracionRoutes');
+const suscripcionRoutes = require('./routes/suscripcionRoutes');
+
+const app = express();
+const defaultOrigins = process.env.NODE_ENV === 'production'
+  ? ['https://fliigo.web.app', 'https://fliigo.app']
+  : ['https://fliigo.web.app', 'https://fliigo.app', 'http://localhost:5500', 'http://127.0.0.1:5500', 'http://localhost:3000', 'http://127.0.0.1:3000'];
+const allowedOrigins = new Set((process.env.CORS_ORIGINS || defaultOrigins.join(','))
+  .split(',')
+  .map(origin => origin.trim())
+  .filter(Boolean));
+
+// Middlewares Globales
+if (process.env.NODE_ENV === 'production') app.set('trust proxy', 1);
+app.use(helmet());
+app.use(cors({
+  origin: (origin, callback) => callback(null, !origin || allowedOrigins.has(origin)),
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Authorization', 'Content-Type']
+}));
+app.use(express.json({ limit: '256kb' }));
+
+// Endpoint de Diagnóstico y Salud de la API
+app.get('/api/health', (req, res) => {
+  res.json({ 
+    app: 'Fligo Engine API', 
+    status: 'ONLINE', 
+    timestamp: new Date() 
+  });
+});
+
+// Registro de Rutas Mapeadas por Módulo en Fligo
+app.use('/api/auth', authRoutes);
+app.use('/api/clientes', clienteRoutes);
+app.use('/api/productos', productoRoutes);
+app.use('/api/reportes', reporteRoutes);
+app.use('/api/leads', leadRoutes);
+app.use('/api/comunicaciones', comunicacionRoutes);
+app.use('/api/configuracion', configuracionRoutes);
+app.use('/api/suscripciones', suscripcionRoutes);
+app.use('/api', ventaRoutes);
+
+// Manejo de Rutas Inexistentes (404)
+app.use((req, res) => {
+  res.status(404).json({ 
+    success: false, 
+    error: 'Ruta no encontrada en Fligo API.' 
+  });
+});
+
+// Manejo Global de Errores (500)
+app.use((err, req, res, next) => {
+  if (err.type === 'entity.too.large') {
+    return res.status(413).json({ success: false, error: 'El cuerpo de la solicitud supera el tamaño permitido.' });
+  }
+  console.error('❌ [Fligo Internal Error]:', err.stack);
+  res.status(500).json({
+    success: false,
+    error: 'Error interno del servidor en Fligo API.'
+  });
+});
+
+const PORT = process.env.PORT || 10000;
+
+app.listen(PORT, () => {
+  console.log(`🚀 [Fligo Engine] Servidor iniciado correctamente en el puerto ${PORT}`);
+});
+
+module.exports = app;
+</file>
+
 <file path="src/controllers/clienteController.js">
 const db = require('../config/db');
+const { activeStore, employeeClient } = require('../utils/tenantValidation');
 
 // 1. Crear un nuevo cliente en Fligo
 exports.crearCliente = async (req, res) => {
@@ -1500,6 +1241,10 @@ exports.crearCliente = async (req, res) => {
   }
 
   try {
+    if ((tiendaAsignada && !(await activeStore(db, tenant_id, tiendaAsignada)))
+      || (req.user.rol === 'EMPLOYEE' && tiendaAsignada !== req.user.tienda_id)) {
+      return res.status(400).json({ success: false, error: 'La tienda seleccionada no pertenece a la empresa o no está asignada a este usuario.' });
+    }
     const result = await db.query(
       `INSERT INTO clientes (tenant_id, tienda_id, nombre, documento_identidad, email, telefono, direccion, categoria, notas)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -1562,7 +1307,7 @@ exports.obtenerClientes = async (req, res) => {
     const clientesQuery = `
       SELECT c.*, t.nombre as nombre_tienda 
       FROM clientes c
-      LEFT JOIN tiendas t ON c.tienda_id = t.id
+      LEFT JOIN tiendas t ON c.tienda_id = t.id AND t.tenant_id = c.tenant_id
       WHERE ${whereClause}
       ORDER BY c.creado_en DESC
       LIMIT $${params.length + 1} OFFSET $${params.length + 2}
@@ -1603,9 +1348,10 @@ exports.obtenerClientePorId = async (req, res) => {
     const result = await db.query(
       `SELECT c.*, t.nombre as nombre_tienda 
        FROM clientes c
-       LEFT JOIN tiendas t ON c.tienda_id = t.id
-       WHERE c.id = $1 AND c.tenant_id = $2 AND c.activo = TRUE`,
-      [id, tenant_id]
+      LEFT JOIN tiendas t ON c.tienda_id = t.id AND t.tenant_id = c.tenant_id
+       WHERE c.id = $1 AND c.tenant_id = $2 AND c.activo = TRUE
+         AND ($3::boolean = FALSE OR c.tienda_id = $4)`,
+      [id, tenant_id, req.user.rol === 'EMPLOYEE', req.user.tienda_id]
     );
 
     if (result.rows.length === 0) {
@@ -1626,9 +1372,17 @@ exports.actualizarCliente = async (req, res) => {
   const { nombre, documento_identidad, email, telefono, direccion, categoria, notas, tienda_id } = req.body;
 
   try {
+    if (req.user.rol === 'EMPLOYEE' && !(await employeeClient(db, tenant_id, id, req.user.tienda_id))) {
+      return res.status(404).json({ success: false, error: 'Cliente no encontrado o sin autorización.' });
+    }
+    if (tienda_id && (!(await activeStore(db, tenant_id, tienda_id))
+      || (req.user.rol === 'EMPLOYEE' && tienda_id !== req.user.tienda_id))) {
+      return res.status(400).json({ success: false, error: 'La tienda seleccionada no pertenece a la empresa o no está asignada a este usuario.' });
+    }
     const checkCliente = await db.query(
-      'SELECT id FROM clientes WHERE id = $1 AND tenant_id = $2 AND activo = TRUE',
-      [id, tenant_id]
+      `SELECT id FROM clientes WHERE id = $1 AND tenant_id = $2 AND activo = TRUE
+       AND ($3::boolean = FALSE OR tienda_id = $4)`,
+      [id, tenant_id, req.user.rol === 'EMPLOYEE', req.user.tienda_id]
     );
 
     if (checkCliente.rows.length === 0) {
@@ -1646,9 +1400,9 @@ exports.actualizarCliente = async (req, res) => {
            notas = COALESCE($7, notas),
            tienda_id = COALESCE($8, tienda_id),
            actualizado_en = CURRENT_TIMESTAMP
-       WHERE id = $9 AND tenant_id = $10
+      WHERE id = $9 AND tenant_id = $10 AND ($11::boolean = FALSE OR tienda_id = $12)
        RETURNING *`,
-      [nombre, documento_identidad, email, telefono, direccion, categoria, notas, tienda_id, id, tenant_id]
+          [nombre, documento_identidad, email, telefono, direccion, categoria, notas, tienda_id, id, tenant_id, req.user.rol === 'EMPLOYEE', req.user.tienda_id]
     );
 
     res.json({
@@ -1684,6 +1438,312 @@ exports.eliminarCliente = async (req, res) => {
   } catch (error) {
     console.error('Error en eliminarCliente [Fligo]:', error);
     res.status(500).json({ success: false, error: 'Error al eliminar el cliente.' });
+  }
+};
+</file>
+
+<file path="src/controllers/productoController.js">
+const db = require('../config/db');
+const { activeProduct, activeStore } = require('../utils/tenantValidation');
+
+// 1. Crear producto e inicializar inventario en las tiendas
+exports.crearProducto = async (req, res) => {
+  const { codigo_sku, codigo_barras, nombre, descripcion, categoria, precio_base, costo, stock_inicial = 0, stock_minimo = 5, tienda_id } = req.body;
+  const tenant_id = req.user.tenant_id;
+  const tiendaAsignada = tienda_id || req.user.tienda_id;
+  const precioValidado = Number(precio_base);
+  const costoValidado = costo === undefined ? 0 : Number(costo);
+  const stockInicialValidado = Number(stock_inicial);
+  const stockMinimoValidado = Number(stock_minimo);
+
+  if (typeof codigo_sku !== 'string' || !codigo_sku.trim() || typeof nombre !== 'string' || !nombre.trim() || precio_base === undefined) {
+    return res.status(400).json({ success: false, error: 'SKU, nombre y precio base son obligatorios.' });
+  }
+  if (!Number.isFinite(precioValidado) || precioValidado < 0 || !Number.isFinite(costoValidado) || costoValidado < 0
+    || !Number.isInteger(stockInicialValidado) || stockInicialValidado < 0
+    || !Number.isInteger(stockMinimoValidado) || stockMinimoValidado < 0) {
+    return res.status(400).json({ success: false, error: 'Precio, costo y cantidades de inventario deben ser valores válidos no negativos.' });
+  }
+
+  const client = await db.pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    if (tiendaAsignada && (!(await activeStore(client, tenant_id, tiendaAsignada))
+      || (req.user.rol === 'EMPLOYEE' && tiendaAsignada !== req.user.tienda_id))) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, error: 'La tienda seleccionada no pertenece a la empresa o no está asignada a este usuario.' });
+    }
+
+    // Insertar Producto
+    const productoRes = await client.query(
+      `INSERT INTO productos (tenant_id, codigo_sku, codigo_barras, nombre, descripcion, categoria, precio_base, costo)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       RETURNING *`,
+      [tenant_id, codigo_sku.trim(), codigo_barras || null, nombre.trim(), descripcion || null, categoria || 'General', precioValidado, costoValidado]
+    );
+
+    const nuevoProducto = productoRes.rows[0];
+
+    // Inicializar inventario en la tienda correspondiente si existe una tienda asignada
+    if (tiendaAsignada) {
+      await client.query(
+        `INSERT INTO inventario_tienda (tenant_id, tienda_id, producto_id, stock_actual, stock_minimo)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [tenant_id, tiendaAsignada, nuevoProducto.id, stockInicialValidado, stockMinimoValidado]
+      );
+
+      // Registrar movimiento de stock inicial si fue mayor a 0
+      if (stockInicialValidado > 0) {
+        await client.query(
+          `INSERT INTO movimientos_inventario (tenant_id, tienda_id, producto_id, usuario_id, tipo_movimiento, cantidad, stock_resultante, motivo)
+           VALUES ($1, $2, $3, $4, 'ENTRADA', $5, $5, 'Stock inicial de creación')`,
+          [tenant_id, tiendaAsignada, nuevoProducto.id, req.user.user_id, stockInicialValidado]
+        );
+      }
+    }
+
+    await client.query('COMMIT');
+
+    res.status(201).json({
+      success: true,
+      message: 'Producto creado exitosamente en Fligo.',
+      data: nuevoProducto
+    });
+
+  } catch (error) {
+    await client.query('ROLLBACK');
+    if (error.code === '23505') { // Violación de restricción UNIQUE (SKU duplicado)
+      return res.status(400).json({ success: false, error: 'El código SKU ya existe en la empresa.' });
+    }
+    console.error('Error en crearProducto [Fligo]:', error);
+    res.status(500).json({ success: false, error: 'Error al registrar el producto.' });
+  } finally {
+    client.release();
+  }
+};
+
+// 2. Obtener productos con stock por tienda y búsqueda rápida (Móvil/POS)
+exports.obtenerProductos = async (req, res) => {
+  const tenant_id = req.user.tenant_id;
+  const { busqueda, categoria, tienda_id, bajo_stock } = req.query;
+  const pageValue = Number.parseInt(req.query.page, 10);
+  const limitValue = Number.parseInt(req.query.limit, 10);
+  const page = Number.isInteger(pageValue) && pageValue > 0 ? pageValue : 1;
+  const limit = Number.isInteger(limitValue) && limitValue > 0 ? Math.min(limitValue, 100) : 20;
+
+  // Empleados consultan stock de su tienda asignada por defecto
+  const targetTiendaId = (req.user.rol === 'EMPLOYEE' && req.user.tienda_id) 
+    ? req.user.tienda_id 
+    : (tienda_id || req.user.tienda_id);
+
+  const offset = (page - 1) * limit;
+  let params = [tenant_id];
+  let conditions = ['p.tenant_id = $1', 'p.activo = TRUE'];
+
+  if (categoria) {
+    params.push(categoria);
+    conditions.push(`p.categoria = $${params.length}`);
+  }
+
+  if (busqueda) {
+    params.push(`%${busqueda}%`);
+    conditions.push(`(p.nombre ILIKE $${params.length} OR p.codigo_sku ILIKE $${params.length} OR p.codigo_barras ILIKE $${params.length})`);
+  }
+
+  if (bajo_stock === 'true' && targetTiendaId) {
+    conditions.push(`COALESCE(i.stock_actual, 0) <= COALESCE(i.stock_minimo, 5)`);
+  }
+
+  const whereClause = conditions.join(' AND ');
+
+  try {
+    let query = `
+      SELECT p.*, 
+             COALESCE(i.stock_actual, 0) as stock_actual,
+             COALESCE(i.stock_minimo, 5) as stock_minimo,
+             t.nombre as nombre_tienda
+      FROM productos p
+      LEFT JOIN inventario_tienda i ON p.id = i.producto_id AND i.tienda_id = $${params.length + 1} AND i.tenant_id = p.tenant_id
+      LEFT JOIN tiendas t ON i.tienda_id = t.id AND t.tenant_id = p.tenant_id
+      WHERE ${whereClause}
+      ORDER BY p.nombre ASC
+      LIMIT $${params.length + 2} OFFSET $${params.length + 3}
+    `;
+
+    const queryParams = [...params, targetTiendaId || null, limit, offset];
+    const result = await db.query(query, queryParams);
+
+    res.json({
+      success: true,
+      data: result.rows,
+      page: parseInt(page),
+      limit: parseInt(limit)
+    });
+
+  } catch (error) {
+    console.error('Error en obtenerProductos [Fligo]:', error);
+    res.status(500).json({ success: false, error: 'Error al consultar productos.' });
+  }
+};
+
+// 3. Ajustar stock manualmente (Entrada / Salida / Corrección)
+exports.ajustarInventario = async (req, res) => {
+  const { producto_id, cantidad, tipo_movimiento, motivo, tienda_id } = req.body;
+  const tenant_id = req.user.tenant_id;
+  const targetTiendaId = tienda_id || req.user.tienda_id;
+
+  if (!producto_id || cantidad === undefined || !tipo_movimiento || !targetTiendaId) {
+    return res.status(400).json({ success: false, error: 'Faltan parámetros obligatorios para el ajuste.' });
+  }
+
+  if (!['ENTRADA', 'SALIDA', 'AJUSTE'].includes(tipo_movimiento)) {
+    return res.status(400).json({ success: false, error: 'Tipo de movimiento inválido.' });
+  }
+  const cantidadValidada = Number(cantidad);
+  if (!Number.isInteger(cantidadValidada) || cantidadValidada < 0
+    || (tipo_movimiento !== 'AJUSTE' && cantidadValidada === 0)) {
+    return res.status(400).json({ success: false, error: 'La cantidad debe ser un entero válido y positivo, excepto en ajustes que admiten cero.' });
+  }
+
+  const client = await db.pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    if (!(await activeStore(client, tenant_id, targetTiendaId))
+      || !(await activeProduct(client, tenant_id, producto_id))) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, error: 'La tienda o el producto no existe en la empresa.' });
+    }
+
+    // Obtener inventario actual o crearlo si no existe el registro en esa tienda
+    let invRes = await client.query(
+      `SELECT * FROM inventario_tienda WHERE tenant_id = $1 AND tienda_id = $2 AND producto_id = $3 FOR UPDATE`,
+      [tenant_id, targetTiendaId, producto_id]
+    );
+
+    let stockActual = 0;
+    if (invRes.rows.length === 0) {
+      const newInv = await client.query(
+        `INSERT INTO inventario_tienda (tenant_id, tienda_id, producto_id, stock_actual)
+         VALUES ($1, $2, $3, 0) RETURNING *`,
+        [tenant_id, targetTiendaId, producto_id]
+      );
+      stockActual = 0;
+    } else {
+      stockActual = invRes.rows[0].stock_actual;
+    }
+
+    // Calcular nuevo stock
+    let nuevoStock = stockActual;
+    if (tipo_movimiento === 'ENTRADA') nuevoStock += cantidadValidada;
+    else if (tipo_movimiento === 'SALIDA') nuevoStock -= cantidadValidada;
+    else if (tipo_movimiento === 'AJUSTE') nuevoStock = cantidadValidada;
+
+    if (nuevoStock < 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, error: 'El ajuste genera un stock negativo no permitido.' });
+    }
+
+    // Actualizar registro de inventario
+    await client.query(
+      `UPDATE inventario_tienda 
+       SET stock_actual = $1, actualizado_en = CURRENT_TIMESTAMP
+       WHERE tenant_id = $2 AND tienda_id = $3 AND producto_id = $4`,
+      [nuevoStock, tenant_id, targetTiendaId, producto_id]
+    );
+
+    // Auditoría de movimiento
+    await client.query(
+      `INSERT INTO movimientos_inventario (tenant_id, tienda_id, producto_id, usuario_id, tipo_movimiento, cantidad, stock_resultante, motivo)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [tenant_id, targetTiendaId, producto_id, req.user.user_id, tipo_movimiento, cantidadValidada, nuevoStock, motivo || 'Ajuste manual']
+    );
+
+    await client.query('COMMIT');
+
+    res.json({
+      success: true,
+      message: 'Inventario actualizado correctamente en Fligo.',
+      data: { producto_id, tienda_id: targetTiendaId, stock_anterior: stockActual, stock_nuevo: nuevoStock }
+    });
+
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Error en ajustarInventario [Fligo]:', error);
+    res.status(500).json({ success: false, error: 'Error interno al actualizar el inventario.' });
+  } finally {
+    client.release();
+  }
+};
+
+// 4. Actualizar producto (Editar)
+exports.actualizarProducto = async (req, res) => {
+  const { id } = req.params;
+  const { codigo_sku, codigo_barras, nombre, descripcion, categoria, precio_base, costo } = req.body;
+  const tenant_id = req.user.tenant_id;
+
+  try {
+    const result = await db.query(
+      `UPDATE productos
+       SET codigo_sku = COALESCE($1, codigo_sku),
+           codigo_barras = COALESCE($2, codigo_barras),
+           nombre = COALESCE($3, nombre),
+           descripcion = COALESCE($4, descripcion),
+           categoria = COALESCE($5, categoria),
+           precio_base = COALESCE($6, precio_base),
+           costo = COALESCE($7, costo),
+           actualizado_en = CURRENT_TIMESTAMP
+       WHERE id = $8 AND tenant_id = $9
+       RETURNING *`,
+      [codigo_sku, codigo_barras, nombre, descripcion, categoria, precio_base, costo, id, tenant_id]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, error: 'Producto no encontrado.' });
+    }
+
+    res.json({
+      success: true,
+      message: 'Producto actualizado con éxito.',
+      data: result.rows[0]
+    });
+  } catch (error) {
+    console.error('Error en actualizarProducto [Fligo]:', error);
+    res.status(500).json({ success: false, error: 'Error al actualizar el producto.' });
+  }
+};
+
+// 5. Eliminar / Desactivar producto (Eliminar y liberar SKU)
+exports.eliminarProducto = async (req, res) => {
+  const { id } = req.params;
+  const tenant_id = req.user.tenant_id;
+
+  try {
+    const result = await db.query(
+      `UPDATE productos
+       SET activo = FALSE,
+           codigo_sku = codigo_sku || '_del_' || EXTRACT(EPOCH FROM NOW())::integer,
+           codigo_barras = CASE WHEN codigo_barras IS NOT NULL THEN codigo_barras || '_del_' || EXTRACT(EPOCH FROM NOW())::integer ELSE NULL END,
+           actualizado_en = CURRENT_TIMESTAMP
+       WHERE id = $1 AND tenant_id = $2
+       RETURNING id`,
+      [id, tenant_id]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, error: 'Producto no encontrado.' });
+    }
+
+    res.json({
+      success: true,
+      message: 'Producto eliminado correctamente.'
+    });
+  } catch (error) {
+    console.error('Error en eliminarProducto [Fligo]:', error);
+    res.status(500).json({ success: false, error: 'Error al eliminar el producto.' });
   }
 };
 </file>
@@ -1901,7 +1961,7 @@ exports.listarEmpresasPlataforma = async (req, res) => {
                   'sucursal', ti.nombre
                 ) ORDER BY u.creado_en)
                 FROM usuarios u
-                LEFT JOIN tiendas ti ON ti.id = u.tienda_id
+                LEFT JOIN tiendas ti ON ti.id = u.tienda_id AND ti.tenant_id = u.tenant_id
                 WHERE u.tenant_id = t.id
               ), '[]'::json) AS cuentas,
               COALESCE((
@@ -2024,6 +2084,263 @@ exports.revisarSolicitud = async (req, res) => {
 };
 </file>
 
+<file path="src/routes/configuracionRoutes.js">
+const express = require('express');
+const router = express.Router();
+const configuracionController = require('../controllers/configuracionController');
+const { verificarToken, autorizarRoles } = require('../middlewares/authMiddleware');
+
+// Ruta pública de versión (no requiere token de autenticación)
+router.get('/version', configuracionController.obtenerVersionApp);
+
+router.use(verificarToken);
+
+// Configuración general de la empresa
+router.get('/tasas-bcv', configuracionController.obtenerTasasBcv);
+router.get('/', configuracionController.obtenerConfiguracion);
+router.put('/', autorizarRoles('OWNER'), configuracionController.actualizarConfiguracion);
+
+// Gestión de Tiendas / Sucursales
+router.get('/tiendas', configuracionController.obtenerTiendas);
+router.post('/tiendas', autorizarRoles('OWNER'), configuracionController.crearTienda);
+
+module.exports = router;
+</file>
+
+<file path="src/routes/ventaRoutes.js">
+const express = require('express');
+const router = express.Router();
+const ventaController = require('../controllers/ventaController');
+const { verificarToken } = require('../middlewares/authMiddleware');
+
+router.use(verificarToken);
+
+// Ventas y POS
+router.post('/ventas', ventaController.registrarVenta);
+router.get('/ventas', ventaController.obtenerVentas);
+router.get('/ventas/:id', ventaController.obtenerVentaPorId);
+router.put('/ventas/:id/pago', ventaController.liquidarDeuda);
+
+// Cotizaciones / Presupuestos
+router.get('/cotizaciones', ventaController.obtenerCotizaciones);
+router.post('/cotizaciones', ventaController.crearCotizacion);
+router.put('/cotizaciones/:id/estado', ventaController.actualizarEstadoCotizacion);
+
+module.exports = router;
+</file>
+
+<file path="test/ventaController.test.js">
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const db = require('../src/config/db');
+const configuracionController = require('../src/controllers/configuracionController');
+const { registrarVenta, liquidarDeuda } = require('../src/controllers/ventaController');
+
+const tenantId = '11111111-1111-4111-8111-111111111111';
+const storeId = '22222222-2222-4222-8222-222222222222';
+const customerId = '33333333-3333-4333-8333-333333333333';
+const productId = '44444444-4444-4444-8444-444444444444';
+const originalConnect = db.pool.connect;
+
+function makeResponse() {
+  return {
+    statusCode: 200,
+    body: null,
+    status(code) { this.statusCode = code; return this; },
+    json(body) { this.body = body; return this; }
+  };
+}
+
+test('rejects negative sale quantities before opening a database connection', async () => {
+  let connectCount = 0;
+  db.pool.connect = async () => { connectCount += 1; throw new Error('Unexpected DB connection'); };
+
+  const response = makeResponse();
+  await registrarVenta({
+    user: { tenant_id: tenantId, tienda_id: storeId, user_id: customerId, rol: 'OWNER' },
+    body: { tienda_id: storeId, metodo_pago: 'EFECTIVO', productos: [{ producto_id: productId, cantidad: -1 }] }
+  }, response);
+
+  assert.equal(response.statusCode, 400);
+  assert.equal(connectCount, 0);
+});
+
+test('requires a client when registering a credit sale', async () => {
+  let connectCount = 0;
+  db.pool.connect = async () => { connectCount += 1; throw new Error('Unexpected DB connection'); };
+
+  try {
+    const response = makeResponse();
+    await registrarVenta({
+      user: { tenant_id: tenantId, tienda_id: storeId, user_id: customerId, rol: 'OWNER' },
+      body: { tienda_id: storeId, metodo_pago: 'CREDITO', productos: [{ producto_id: productId, cantidad: 1 }] }
+    }, response);
+
+    assert.equal(response.statusCode, 400);
+    assert.equal(connectCount, 0);
+  } finally {
+    db.pool.connect = originalConnect;
+  }
+});
+
+test('records a credit sale with the full total as pending balance', async () => {
+  const queries = [];
+  let saleParams;
+  db.pool.connect = async () => ({
+    query: async (text, params) => {
+      queries.push(text);
+      if (text.includes('SELECT id FROM tiendas')) return { rows: [{ id: storeId }] };
+      if (text.includes('SELECT id FROM clientes')) return { rows: [{ id: customerId }] };
+      if (text.includes('SELECT p.id, p.precio_base')) return { rows: [{ id: productId, precio_base: '25.00', stock_actual: 5 }] };
+      if (text.includes('INSERT INTO ventas')) {
+        saleParams = params;
+        return { rows: [{ id: '55555555-5555-4555-8555-555555555555' }] };
+      }
+      return { rows: [] };
+    },
+    release() {}
+  });
+
+  try {
+    const response = makeResponse();
+    await registrarVenta({
+      user: { tenant_id: tenantId, tienda_id: storeId, user_id: customerId, rol: 'OWNER' },
+      body: {
+        tienda_id: storeId,
+        cliente_id: customerId,
+        metodo_pago: 'CREDITO',
+        productos: [{ producto_id: productId, cantidad: 1 }]
+      }
+    }, response);
+
+    assert.equal(response.statusCode, 201);
+    assert.equal(saleParams[5], 'CREDITO');
+    assert.equal(saleParams[11], 'PENDIENTE');
+    assert.equal(saleParams[12], 25);
+    assert.equal(queries.includes('COMMIT'), true);
+  } finally {
+    db.pool.connect = originalConnect;
+  }
+});
+
+test('settles a pending sale and records the selected payment method', async () => {
+  const queries = [];
+  db.pool.connect = async () => ({
+    query: async (text, params) => {
+      queries.push({ text, params });
+      if (text.includes('SELECT id, tienda_id, estado, estado_pago')) {
+        return { rows: [{ id: '55555555-5555-4555-8555-555555555555', tienda_id: storeId, estado: 'COMPLETADA', estado_pago: 'PENDIENTE', total: '25.00' }] };
+      }
+      if (text.includes('UPDATE ventas')) return { rows: [{ id: params[3], metodo_pago: params[0], estado_pago: 'PAGADA', saldo_pendiente: '0.00' }] };
+      return { rows: [] };
+    },
+    release() {}
+  });
+
+  try {
+    const response = makeResponse();
+    await liquidarDeuda({
+      params: { id: '55555555-5555-4555-8555-555555555555' },
+      body: { metodo_pago: 'PAGO_MOVIL' },
+      user: { tenant_id: tenantId, tienda_id: storeId, rol: 'OWNER' }
+    }, response);
+
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.body.data.estado_pago, 'PAGADA');
+    assert.equal(response.body.data.saldo_pendiente, '0.00');
+    assert.equal(queries.find(query => query.text.includes('UPDATE ventas')).params[0], 'PAGO_MOVIL');
+    assert.equal(queries.some(query => query.text === 'COMMIT'), true);
+  } finally {
+    db.pool.connect = originalConnect;
+  }
+});
+
+test('settles a pending sale using multiple payment methods and records the breakdown', async () => {
+  const queries = [];
+  const originalGetRates = configuracionController.obtenerDatosTasasBcv;
+  configuracionController.obtenerDatosTasasBcv = async () => ({ usd_ves: 50, eur_ves: 55 });
+  db.pool.connect = async () => ({
+    query: async (text, params) => {
+      queries.push({ text, params });
+      if (text.includes('SELECT id, tienda_id, estado, estado_pago')) {
+        return { rows: [{
+          id: '55555555-5555-4555-8555-555555555555',
+          tienda_id: storeId,
+          estado: 'COMPLETADA',
+          estado_pago: 'PENDIENTE',
+          total: '25.00',
+          saldo_pendiente: '25.00'
+        }] };
+      }
+      if (text.includes('UPDATE ventas')) {
+        return { rows: [{ id: params[3], metodo_pago: params[0], estado_pago: 'PAGADA', saldo_pendiente: '0.00' }] };
+      }
+      return { rows: [] };
+    },
+    release() {}
+  });
+
+  try {
+    const response = makeResponse();
+    await liquidarDeuda({
+      params: { id: '55555555-5555-4555-8555-555555555555' },
+      body: {
+        pagos: [
+          { metodo_pago: 'EFECTIVO', moneda: 'VES', monto: 1007.5 },
+          { metodo_pago: 'DIVISA', moneda: 'USD', monto: 5 }
+        ]
+      },
+      user: { tenant_id: tenantId, tienda_id: storeId, rol: 'OWNER' }
+    }, response);
+
+    const update = queries.find(query => query.text.includes('UPDATE ventas'));
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.body.data.estado_pago, 'PAGADA');
+    assert.equal(response.body.igtf_bs, 7.5);
+    assert.equal(update.params[0], 'MIXTO');
+    assert.equal(update.params[1], 0.15);
+    assert.match(update.params[2], /EFECTIVO 1007\.50 VES; DIVISA USD 5\.00 USD/);
+    assert.match(update.text, /NULLIF\(\$3::text, ''\)/);
+    assert.equal(queries.some(query => query.text === 'COMMIT'), true);
+  } finally {
+    configuracionController.obtenerDatosTasasBcv = originalGetRates;
+    db.pool.connect = originalConnect;
+  }
+});
+
+test('rejects a customer from another tenant before inserting a sale', async () => {
+  const queries = [];
+  db.pool.connect = async () => ({
+    query: async (text, params) => {
+      queries.push({ text, params });
+      if (text.includes('SELECT id FROM tiendas')) return { rows: [{ id: storeId }] };
+      if (text.includes('SELECT id FROM clientes')) return { rows: [] };
+      return { rows: [] };
+    },
+    release() {}
+  });
+
+  try {
+    const response = makeResponse();
+    await registrarVenta({
+      user: { tenant_id: tenantId, tienda_id: storeId, user_id: customerId, rol: 'OWNER' },
+      body: {
+        tienda_id: storeId,
+        cliente_id: customerId,
+        metodo_pago: 'EFECTIVO',
+        productos: [{ producto_id: productId, cantidad: 1 }]
+      }
+    }, response);
+
+    assert.equal(response.statusCode, 404);
+    assert.equal(queries.some(query => query.text.includes('INSERT INTO ventas')), false);
+    assert.equal(queries.some(query => query.text === 'ROLLBACK'), true);
+  } finally {
+    db.pool.connect = originalConnect;
+  }
+});
+</file>
+
 <file path="package.json">
 {
   "name": "fligo-backend",
@@ -2032,14 +2349,17 @@ exports.revisarSolicitud = async (req, res) => {
   "main": "src/app.js",
   "scripts": {
     "start": "node --use-system-ca src/app.js",
-    "dev": "nodemon --exec \"node --use-system-ca\" src/app.js"
+    "dev": "nodemon --exec \"node --use-system-ca\" src/app.js",
+    "test": "node --test"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
+    "express-rate-limit": "^8.7.1",
     "firebase-admin": "^14.5.0",
+    "helmet": "^8.3.0",
     "jsonwebtoken": "^9.0.2",
     "pg": "^8.11.5"
   },
@@ -2047,6 +2367,258 @@ exports.revisarSolicitud = async (req, res) => {
     "nodemon": "^3.1.0"
   }
 }
+</file>
+
+<file path="database.sql">
+-- Creación de la base de datos para Fligo
+-- CREATE DATABASE fligo_db;
+
+-- Habilitar extensión para UUIDs
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+-- Tabla de Inquilinos / Empresas (Tenants de Fligo)
+CREATE TABLE tenants (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    nombre_empresa VARCHAR(150) NOT NULL,
+    plan VARCHAR(50) DEFAULT 'basic',
+    prueba_hasta TIMESTAMPTZ,
+    activo BOOLEAN DEFAULT TRUE,
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Tabla de Tiendas / Sucursales por Empresa
+CREATE TABLE tiendas (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    nombre VARCHAR(100) NOT NULL,
+    direccion TEXT,
+    telefono VARCHAR(30),
+    activa BOOLEAN DEFAULT TRUE,
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Tabla de Usuarios / Empleados de Fligo
+-- Roles: 'SUPERADMIN', 'OWNER', 'MANAGER', 'EMPLOYEE'
+CREATE TABLE usuarios (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tienda_id UUID REFERENCES tiendas(id) ON DELETE SET NULL, -- NULL si es OWNER
+    nombre VARCHAR(100) NOT NULL,
+    email VARCHAR(120) NOT NULL UNIQUE,
+    password_hash VARCHAR(255) NOT NULL,
+    rol VARCHAR(30) NOT NULL DEFAULT 'EMPLOYEE',
+    activo BOOLEAN DEFAULT TRUE,
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+-- Tabla de Clientes de Fligo (Multi-Tenant y Multi-Tienda)
+CREATE TABLE clientes (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tienda_id UUID REFERENCES tiendas(id) ON DELETE SET NULL, -- Tienda de origen/preferida
+    nombre VARCHAR(120) NOT NULL,
+    documento_identidad VARCHAR(50), -- RIF, Cédula, DNI, Pass
+    email VARCHAR(120),
+    telefono VARCHAR(30),
+    direccion TEXT,
+    categoria VARCHAR(50) DEFAULT 'General', -- 'VIP', 'Mayorista', 'Frecuente', 'General'
+    notas TEXT,
+    activo BOOLEAN DEFAULT TRUE,
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+-- Tabla de Productos Centralizados en Fligo
+CREATE TABLE productos (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    codigo_sku VARCHAR(50) NOT NULL,
+    codigo_barras VARCHAR(100),
+    nombre VARCHAR(150) NOT NULL,
+    descripcion TEXT,
+    categoria VARCHAR(80) DEFAULT 'General',
+    precio_base DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+    costo DECIMAL(12, 2) DEFAULT 0.00,
+    activo BOOLEAN DEFAULT TRUE,
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT unique_sku_per_tenant UNIQUE (tenant_id, codigo_sku)
+);
+
+-- Tabla de Inventario por Sucursal/Tienda
+CREATE TABLE inventario_tienda (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tienda_id UUID NOT NULL REFERENCES tiendas(id) ON DELETE CASCADE,
+    producto_id UUID NOT NULL REFERENCES productos(id) ON DELETE CASCADE,
+    stock_actual INT NOT NULL DEFAULT 0,
+    stock_minimo INT NOT NULL DEFAULT 5,
+    actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT unique_producto_tienda UNIQUE (tienda_id, producto_id)
+);
+
+-- Tabla para Historial y Trazabilidad de Movimientos
+-- Tipos: 'ENTRADA', 'SALIDA', 'AJUSTE', 'VENTA', 'TRANSFERENCIA'
+CREATE TABLE movimientos_inventario (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tienda_id UUID NOT NULL REFERENCES tiendas(id) ON DELETE CASCADE,
+    producto_id UUID NOT NULL REFERENCES productos(id) ON DELETE CASCADE,
+    usuario_id UUID REFERENCES usuarios(id) ON DELETE SET NULL,
+    tipo_movimiento VARCHAR(30) NOT NULL,
+    cantidad INT NOT NULL,
+    stock_resultante INT NOT NULL,
+    motivo TEXT,
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+-- Tabla de Cotizaciones / Presupuestos en Fligo
+CREATE TABLE cotizaciones (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tienda_id UUID NOT NULL REFERENCES tiendas(id) ON DELETE CASCADE,
+    cliente_id UUID REFERENCES clientes(id) ON DELETE SET NULL,
+    usuario_id UUID REFERENCES usuarios(id) ON DELETE SET NULL,
+    subtotal DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+    impuesto DECIMAL(12, 2) DEFAULT 0.00,
+    descuento DECIMAL(12, 2) DEFAULT 0.00,
+    total DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+    estado VARCHAR(30) DEFAULT 'PENDIENTE', -- 'PENDIENTE', 'APROBADA', 'RECHAZADA', 'CONVERTIDA'
+    notas TEXT,
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Detalle de Ítems en Cotización
+CREATE TABLE detalle_cotizacion (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    cotizacion_id UUID NOT NULL REFERENCES cotizaciones(id) ON DELETE CASCADE,
+    producto_id UUID REFERENCES productos(id) ON DELETE SET NULL,
+    cantidad INT NOT NULL DEFAULT 1,
+    precio_unitario DECIMAL(12, 2) NOT NULL,
+    subtotal DECIMAL(12, 2) NOT NULL
+);
+
+-- Tabla de Ventas / Pedidos POS en Fligo
+CREATE TABLE ventas (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tienda_id UUID NOT NULL REFERENCES tiendas(id) ON DELETE CASCADE,
+    cliente_id UUID REFERENCES clientes(id) ON DELETE SET NULL,
+    usuario_id UUID REFERENCES usuarios(id) ON DELETE SET NULL,
+    cotizacion_id UUID REFERENCES cotizaciones(id) ON DELETE SET NULL,
+    metodo_pago VARCHAR(50) NOT NULL, -- 'EFECTIVO', 'PAGO_MOVIL', 'TRANSFERENCIA', 'TARJETA', 'DIVISA', 'CREDITO'
+    subtotal DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+    impuesto DECIMAL(12, 2) DEFAULT 0.00,
+    descuento DECIMAL(12, 2) DEFAULT 0.00,
+    total DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+    estado VARCHAR(30) DEFAULT 'COMPLETADA', -- 'COMPLETADA', 'ANULADA'
+    estado_pago VARCHAR(20) NOT NULL DEFAULT 'PAGADA',
+    saldo_pendiente DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+    notas TEXT,
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_ventas_deudas_pendientes
+    ON ventas (tenant_id, tienda_id, creado_en DESC)
+    WHERE estado_pago = 'PENDIENTE';
+
+-- Detalle de Ítems de la Venta
+CREATE TABLE detalle_venta (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    venta_id UUID NOT NULL REFERENCES ventas(id) ON DELETE CASCADE,
+    producto_id UUID REFERENCES productos(id) ON DELETE SET NULL,
+    cantidad INT NOT NULL DEFAULT 1,
+    precio_unitario DECIMAL(12, 2) NOT NULL,
+    subtotal DECIMAL(12, 2) NOT NULL
+);
+-- =========================================================
+-- MÓDULO 6: EMBUDO DE VENTAS Y PROSPECTOS (LEADS & PIPELINE)
+-- =========================================================
+CREATE TABLE leads (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    tienda_id UUID REFERENCES tiendas(id) ON DELETE SET NULL,
+    vendedor_id UUID REFERENCES usuarios(id) ON DELETE SET NULL,
+    cliente_id UUID REFERENCES clientes(id) ON DELETE SET NULL,
+    nombre VARCHAR(120) NOT NULL,
+    email VARCHAR(120),
+    telefono VARCHAR(30),
+    empresa_origen VARCHAR(120),
+    valor_estimado DECIMAL(12, 2) DEFAULT 0.00,
+    etapa VARCHAR(50) DEFAULT 'NUEVO', -- 'NUEVO', 'CONTACTADO', 'COTIZADO', 'NEGOCIACION', 'GANADO', 'PERDIDO'
+    motivo_cierre TEXT,
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE tareas_lead (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    lead_id UUID NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    usuario_id UUID REFERENCES usuarios(id) ON DELETE SET NULL,
+    titulo VARCHAR(150) NOT NULL,
+    descripcion TEXT,
+    tipo VARCHAR(50) DEFAULT 'LLAMADA', -- 'LLAMADA', 'REUNION', 'EMAIL', 'WHATSAPP', 'OTRO'
+    fecha_vencimiento TIMESTAMP NOT NULL,
+    completada BOOLEAN DEFAULT FALSE,
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- =========================================================
+-- MÓDULO 7: COMUNICACIONES E INTERACCIONES (OMNICANAL)
+-- =========================================================
+CREATE TABLE interacciones (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    cliente_id UUID REFERENCES clientes(id) ON DELETE CASCADE,
+    lead_id UUID REFERENCES leads(id) ON DELETE CASCADE,
+    usuario_id UUID REFERENCES usuarios(id) ON DELETE SET NULL,
+    canal VARCHAR(50) NOT NULL, -- 'WHATSAPP', 'EMAIL', 'LLAMADA', 'NOTA_INTERNA'
+    mensaje TEXT NOT NULL,
+    metadata JSONB, -- Datos adicionales (ej: ID mensaje WhatsApp, estado de entrega)
+    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- =========================================================
+-- MÓDULO 8: CONFIGURACIÓN DE EMPRESA Y SUSCRIPCIÓN SAAS
+-- =========================================================
+CREATE TABLE configuracion_empresa (
+    tenant_id UUID PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+    logo_url TEXT,
+    moneda_principal VARCHAR(10) DEFAULT 'USD',
+    simbolo_moneda VARCHAR(5) DEFAULT '$',
+    impuesto_defecto DECIMAL(5, 2) DEFAULT 16.00,
+    tasa_cambio DECIMAL(12, 4) DEFAULT 1.0000,
+    direccion_fiscal TEXT,
+    documento_fiscal VARCHAR(50), -- RIF / NIT / DNI Fiscal
+    telefono_contacto VARCHAR(30),
+    margen_ganancia_defecto DECIMAL(5, 2) DEFAULT 30.00,
+    actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- ÍNDICES PARA RENDIMIENTO
+CREATE INDEX idx_leads_tenant_etapa ON leads(tenant_id, etapa);
+CREATE INDEX idx_tareas_lead ON tareas_lead(lead_id, fecha_vencimiento);
+CREATE INDEX idx_interacciones_cliente ON interacciones(cliente_id);
+CREATE INDEX idx_interacciones_lead ON interacciones(lead_id);
+
+-- Índices para optimización de reportes y consultas
+CREATE INDEX idx_ventas_tenant_tienda ON ventas(tenant_id, tienda_id);
+CREATE INDEX idx_ventas_fecha ON ventas(creado_en);
+CREATE INDEX idx_cotizaciones_tenant_tienda ON cotizaciones(tenant_id, tienda_id);
+
+-- Índices de Rendimiento
+CREATE INDEX idx_productos_tenant ON productos(tenant_id);
+CREATE INDEX idx_productos_busqueda ON productos(tenant_id, codigo_sku, codigo_barras, nombre);
+CREATE INDEX idx_inventario_tienda ON inventario_tienda(tienda_id, producto_id);
+CREATE INDEX idx_movimientos_tenant_tienda ON movimientos_inventario(tenant_id, tienda_id);
+
+-- Índices para búsquedas rápidas y aislamiento
+CREATE INDEX idx_clientes_tenant ON clientes(tenant_id);
+CREATE INDEX idx_clientes_tienda ON clientes(tienda_id);
+CREATE INDEX idx_clientes_busqueda ON clientes(tenant_id, nombre, documento_identidad, email);
+
+-- Índices de rendimiento
+CREATE INDEX idx_tiendas_tenant ON tiendas(tenant_id);
+CREATE INDEX idx_usuarios_tenant ON usuarios(tenant_id);
+CREATE INDEX idx_usuarios_tienda ON usuarios(tienda_id);
 </file>
 
 <file path="docs/AUTENTICACION_FIREBASE.md">
@@ -2071,6 +2643,14 @@ Por esta decisión el backend no crea identidades en Firebase Admin. El usuario 
 5. En Firebase Authentication, autoriza los dominios reales de Hosting y cualquier dominio local utilizado para desarrollo (por ejemplo, `localhost` o `127.0.0.1`).
 6. Prueba registro con correo, el enlace de verificación, Google, restablecimiento de contraseña, una cuenta anterior y una cuenta de empleado.
 
+## Configuración de seguridad del backend
+
+- En Render, configura **Start Command** como `npm start` (no `node src/app.js`). El script ejecuta Node.js con `--use-system-ca`, necesario para validar certificados emitidos por autoridades del sistema.
+- Configura `CORS_ORIGINS` en Render como una lista separada por comas de los orígenes exactos que sirven el frontend, por ejemplo `https://fliigo.web.app,https://fliigo.app`. No incluyas comodines ni localhost en producción.
+- En producción son obligatorios `DATABASE_URL` y `JWT_SECRET`. Si el backend y PostgreSQL están en la misma región de Render, usa la **Internal Database URL**. Render cifra las conexiones internas TLS, pero sus certificados son autofirmados y no se pueden validar con `rejectUnauthorized: true`; configura `PGSSL_REJECT_UNAUTHORIZED=false` en el entorno del servicio backend para permitir ese certificado. TLS sigue activo, pero el cliente no valida la identidad del certificado, así que limita este ajuste a conexiones internas a Render. Para conexiones externas u otros proveedores, conserva la validación (variable sin definir o `true`) y usa la URL y CA recomendadas por el proveedor.
+- Los intentos de crear sesión y migrar cuentas están limitados por IP. El almacenamiento del límite es local al proceso; si Render ejecuta varias instancias, configura un almacén compartido para que el límite sea común a todas.
+- `.env` y `node_modules` están excluidos de Git. `.env` estuvo versionado anteriormente: si el repositorio se publicó o compartió, rota las credenciales que pudo contener. Quitar el archivo del siguiente commit no borra valores del historial anterior.
+
 Los endpoints `/api/auth/login` y `/api/auth/register-tenant` ya no se utilizan ni están publicados: el acceso se realiza mediante `/api/auth/firebase-session`, que rechaza tokens sin correo verificado.
 
 ## Cuentas existentes
@@ -2084,204 +2664,6 @@ Los endpoints `/api/auth/login` y `/api/auth/register-tenant` ya no se utilizan 
 El restablecimiento de contraseña afecta a Firebase Authentication. Ya no modifica ni utiliza `password_hash` de PostgreSQL para iniciar sesión.
 </file>
 
-<file path="src/controllers/configuracionController.js">
-const db = require('../config/db');
-const https = require('https');
-const tls = require('tls');
-const fs = require('fs');
-const path = require('path');
-
-const bcvCertificateAuthority = fs.readFileSync(
-  path.join(__dirname, '../certs/sectigo-public-server-authentication-ca-dv-r36.pem')
-);
-
-let tasaBcvCache = null;
-let tasaBcvFetchedAt = 0;
-const BCV_CACHE_DURATION_MS = 60 * 60 * 1000;
-
-function parseTasaBcv(html, id) {
-  const block = html.match(new RegExp(`<div\\b[^>]*\\bid=["']${id}["'][^>]*>([\\s\\S]*?)<\\/div>\\s*<\\/div>\\s*<\\/div>`, 'i'));
-  const value = block?.[1].match(/<strong\b[^>]*>([\s\S]*?)<\/strong>/i)?.[1]
-    .replace(/<[^>]*>/g, '')
-    .replace(/&nbsp;|&#160;/gi, ' ')
-    .trim();
-  if (!value) throw new Error(`El BCV no publicó la tasa ${id === 'dolar' ? 'USD' : 'EUR'}.`);
-  const rate = Number(value.replace(/\./g, '').replace(',', '.'));
-  if (!Number.isFinite(rate) || rate <= 0) throw new Error(`La tasa ${id} publicada por el BCV no es válida.`);
-  return rate;
-}
-
-function downloadPaginaBcv() {
-  return new Promise((resolve, reject) => {
-    const request = https.get('https://www.bcv.org.ve/', {
-      headers: { 'User-Agent': 'Fligo CRM/1.0 (consulta de tipo de cambio)', Accept: 'text/html' },
-      ca: [...tls.rootCertificates, bcvCertificateAuthority]
-    }, response => {
-      if (response.statusCode !== 200) {
-        response.resume();
-        reject(new Error(`El BCV respondió HTTP ${response.statusCode}.`));
-        return;
-      }
-      let html = '';
-      response.setEncoding('utf8');
-      response.on('data', chunk => {
-        html += chunk;
-        if (html.length > 5_000_000) request.destroy(new Error('La página del BCV superó el tamaño permitido.'));
-      });
-      response.on('end', () => resolve(html));
-      response.on('error', reject);
-    });
-    request.setTimeout(8000, () => request.destroy(new Error('La consulta al BCV excedió el tiempo límite.')));
-    request.on('error', reject);
-  });
-}
-
-async function obtenerDatosTasasBcv() {
-  if (tasaBcvCache && Date.now() - tasaBcvFetchedAt < BCV_CACHE_DURATION_MS) {
-    return tasaBcvCache;
-  }
-  const html = await downloadPaginaBcv();
-  const fechaValor = html.match(/Fecha\s+Valor:\s*(?:<[^>]*>\s*)*([^<]+)/i)?.[1]
-    ?.replace(/<[^>]*>/g, '')
-    .replace(/&nbsp;|&#160;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const tasas = {
-    usd_ves: parseTasaBcv(html, 'dolar'),
-    eur_ves: parseTasaBcv(html, 'euro'),
-    fecha_valor: fechaValor || null,
-    actualizado_en: new Date().toISOString(),
-    fuente: 'Banco Central de Venezuela'
-  };
-  tasaBcvCache = tasas;
-  tasaBcvFetchedAt = Date.now();
-  return tasas;
-}
-
-exports.obtenerDatosTasasBcv = obtenerDatosTasasBcv;
-
-exports.obtenerTasasBcv = async (req, res) => {
-  try {
-    return res.json({ success: true, data: await obtenerDatosTasasBcv() });
-  } catch (error) {
-    console.error('Error en obtenerTasasBcv [BCV]:', error);
-    return res.status(502).json({
-      success: false,
-      error: 'No fue posible consultar la tasa de referencia del BCV.'
-    });
-  }
-};
-
-exports.parseTasasBcv = html => ({
-  usd_ves: parseTasaBcv(html, 'dolar'),
-  eur_ves: parseTasaBcv(html, 'euro'),
-  fecha_valor: html.match(/Fecha\s+Valor:\s*(?:<[^>]*>\s*)*([^<]+)/i)?.[1]?.replace(/\s+/g, ' ').trim() || null
-});
-
-// 1. Obtener o crear configuración global de la empresa
-exports.obtenerConfiguracion = async (req, res) => {
-  const tenant_id = req.user.tenant_id;
-
-  try {
-    let result = await db.query(
-      `SELECT c.*, t.nombre_empresa, t.plan 
-       FROM configuracion_empresa c
-       RIGHT JOIN tenants t ON c.tenant_id = t.id
-       WHERE t.id = $1`,
-      [tenant_id]
-    );
-
-    if (result.rows.length === 0) {
-      return res.status(404).json({ success: false, error: 'Empresa no encontrada.' });
-    }
-
-    res.json({ success: true, data: result.rows[0] });
-  } catch (error) {
-    console.error('Error en obtenerConfiguracion [Fligo]:', error);
-    res.status(500).json({ success: false, error: 'Error al obtener la configuración de la empresa.' });
-  }
-};
-
-// 2. Actualizar configuración de la empresa (Moneda, Tasa, Impuestos)
-exports.actualizarConfiguracion = async (req, res) => {
-  const tenant_id = req.user.tenant_id;
-  const { logo_url, moneda_principal, simbolo_moneda, impuesto_defecto, tasa_cambio, direccion_fiscal, documento_fiscal } = req.body;
-
-  try {
-    const result = await db.query(
-      `INSERT INTO configuracion_empresa (tenant_id, logo_url, moneda_principal, simbolo_moneda, impuesto_defecto, tasa_cambio, direccion_fiscal, documento_fiscal)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-       ON CONFLICT (tenant_id) DO UPDATE SET
-         logo_url = COALESCE(EXCLUDED.logo_url, configuracion_empresa.logo_url),
-         moneda_principal = COALESCE(EXCLUDED.moneda_principal, configuracion_empresa.moneda_principal),
-         simbolo_moneda = COALESCE(EXCLUDED.simbolo_moneda, configuracion_empresa.simbolo_moneda),
-         impuesto_defecto = COALESCE(EXCLUDED.impuesto_defecto, configuracion_empresa.impuesto_defecto),
-         tasa_cambio = COALESCE(EXCLUDED.tasa_cambio, configuracion_empresa.tasa_cambio),
-         direccion_fiscal = COALESCE(EXCLUDED.direccion_fiscal, configuracion_empresa.direccion_fiscal),
-         documento_fiscal = COALESCE(EXCLUDED.documento_fiscal, configuracion_empresa.documento_fiscal),
-         actualizado_en = CURRENT_TIMESTAMP
-       RETURNING *`,
-      [tenant_id, logo_url || null, moneda_principal || 'USD', simbolo_moneda || '$', impuesto_defecto || 16.00, tasa_cambio || 1.0000, direccion_fiscal || null, documento_fiscal || null]
-    );
-
-    res.json({
-      success: true,
-      message: 'Configuración de la empresa actualizada con éxito en Fligo.',
-      data: result.rows[0]
-    });
-  } catch (error) {
-    console.error('Error en actualizarConfiguracion [Fligo]:', error);
-    res.status(500).json({ success: false, error: 'Error al guardar la configuración.' });
-  }
-};
-
-// 3. Crear nueva Sucursal / Tienda en la Empresa
-exports.crearTienda = async (req, res) => {
-  const { nombre, direccion, telefono } = req.body;
-  const tenant_id = req.user.tenant_id;
-
-  if (!nombre) {
-    return res.status(400).json({ success: false, error: 'El nombre de la tienda es obligatorio.' });
-  }
-
-  try {
-    const result = await db.query(
-      `INSERT INTO tiendas (tenant_id, nombre, direccion, telefono)
-       VALUES ($1, $2, $3, $4)
-       RETURNING *`,
-      [tenant_id, nombre, direccion || null, telefono || null]
-    );
-
-    res.status(201).json({
-      success: true,
-      message: 'Nueva tienda registrada en Fligo.',
-      data: result.rows[0]
-    });
-  } catch (error) {
-    console.error('Error en crearTienda [Fligo]:', error);
-    res.status(500).json({ success: false, error: 'Error al crear la tienda.' });
-  }
-};
-
-// 4. Listar todas las tiendas de la empresa
-exports.obtenerTiendas = async (req, res) => {
-  const tenant_id = req.user.tenant_id;
-
-  try {
-    const result = await db.query(
-      `SELECT * FROM tiendas WHERE tenant_id = $1 AND activa = TRUE ORDER BY creado_en ASC`,
-      [tenant_id]
-    );
-
-    res.json({ success: true, data: result.rows });
-  } catch (error) {
-    console.error('Error en obtenerTiendas [Fligo]:', error);
-    res.status(500).json({ success: false, error: 'Error al obtener la lista de tiendas.' });
-  }
-};
-</file>
-
 <file path="src/controllers/authController.js">
 const crypto = require('crypto');
 const db = require('../config/db');
@@ -2289,6 +2671,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const firebaseTokenVerifier = require('../config/firebaseTokenVerifier');
 const { estadoSuscripcion } = require('../utils/suscripcion');
+const { activeStore } = require('../utils/tenantValidation');
 
 function createSession(user, res) {
   const token = jwt.sign(
@@ -2483,8 +2866,15 @@ exports.createEmpleado = async (req, res) => {
   if (!['MANAGER', 'EMPLOYEE'].includes(rol) || typeof password !== 'string' || password.length < 6) {
     return res.status(400).json({ success: false, error: 'El rol o la contraseña proporcionados no son válidos.' });
   }
+  if (typeof nombre !== 'string' || nombre.trim().length > 100 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+    || password.length > 128) {
+    return res.status(400).json({ success: false, error: 'El nombre, correo o contraseña no cumplen el formato permitido.' });
+  }
 
   try {
+    if (tienda_id && !(await activeStore(db, tenant_id, tienda_id))) {
+      return res.status(400).json({ success: false, error: 'La tienda seleccionada no pertenece a la empresa o está inactiva.' });
+    }
     const existingUser = await db.query('SELECT id FROM usuarios WHERE LOWER(email) = $1', [email]);
     if (existingUser.rows.length > 0) {
       return res.status(400).json({ success: false, error: 'El correo electrónico ya está registrado en Fligo.' });
@@ -2495,7 +2885,7 @@ exports.createEmpleado = async (req, res) => {
       `INSERT INTO usuarios (tenant_id, tienda_id, nombre, email, password_hash, rol)
        VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING id, nombre, email, rol, tienda_id, creado_en`,
-      [tenant_id, tienda_id || null, nombre, email, passwordHash, rol]
+      [tenant_id, tienda_id || null, nombre.trim(), email, passwordHash, rol]
     );
 
     res.status(201).json({
@@ -2517,7 +2907,7 @@ exports.getProfile = async (req, res) => {
               s.nombre as nombre_tienda
        FROM usuarios u
        JOIN tenants t ON u.tenant_id = t.id
-       LEFT JOIN tiendas s ON u.tienda_id = s.id
+      LEFT JOIN tiendas s ON u.tienda_id = s.id AND s.tenant_id = u.tenant_id
        WHERE u.id = $1`,
       [req.user.user_id]
     );
@@ -2548,9 +2938,253 @@ exports.getProfile = async (req, res) => {
 };
 </file>
 
+<file path="src/controllers/configuracionController.js">
+const db = require('../config/db');
+const https = require('https');
+const tls = require('tls');
+const fs = require('fs');
+const path = require('path');
+
+const bcvCertificateAuthority = fs.readFileSync(
+  path.join(__dirname, '../certs/sectigo-public-server-authentication-ca-dv-r36.pem')
+);
+
+let tasaBcvCache = null;
+let tasaBcvFetchedAt = 0;
+const BCV_CACHE_DURATION_MS = 60 * 60 * 1000;
+
+function parseTasaBcv(html, id) {
+  const block = html.match(new RegExp(`<div\\b[^>]*\\bid=["']${id}["'][^>]*>([\\s\\S]*?)<\\/div>\\s*<\\/div>\\s*<\\/div>`, 'i'));
+  const value = block?.[1].match(/<strong\b[^>]*>([\s\S]*?)<\/strong>/i)?.[1]
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;|&#160;/gi, ' ')
+    .trim();
+  if (!value) throw new Error(`El BCV no publicó la tasa ${id === 'dolar' ? 'USD' : 'EUR'}.`);
+  const rate = Number(value.replace(/\./g, '').replace(',', '.'));
+  if (!Number.isFinite(rate) || rate <= 0) throw new Error(`La tasa ${id} publicada por el BCV no es válida.`);
+  return rate;
+}
+
+function downloadPaginaBcv() {
+  return new Promise((resolve, reject) => {
+    const request = https.get('https://www.bcv.org.ve/', {
+      headers: { 'User-Agent': 'Fligo CRM/1.0 (consulta de tipo de cambio)', Accept: 'text/html' },
+      ca: [...tls.rootCertificates, bcvCertificateAuthority]
+    }, response => {
+      if (response.statusCode !== 200) {
+        response.resume();
+        reject(new Error(`El BCV respondió HTTP ${response.statusCode}.`));
+        return;
+      }
+      let html = '';
+      response.setEncoding('utf8');
+      response.on('data', chunk => {
+        html += chunk;
+        if (html.length > 5_000_000) request.destroy(new Error('La página del BCV superó el tamaño permitido.'));
+      });
+      response.on('end', () => resolve(html));
+      response.on('error', reject);
+    });
+    request.setTimeout(8000, () => request.destroy(new Error('La consulta al BCV excedió el tiempo límite.')));
+    request.on('error', reject);
+  });
+}
+
+async function obtenerDatosTasasBcv() {
+  if (tasaBcvCache && Date.now() - tasaBcvFetchedAt < BCV_CACHE_DURATION_MS) {
+    return tasaBcvCache;
+  }
+  const html = await downloadPaginaBcv();
+  const fechaValor = html.match(/Fecha\s+Valor:\s*(?:<[^>]*>\s*)*([^<]+)/i)?.[1]
+    ?.replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;|&#160;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const tasas = {
+    usd_ves: parseTasaBcv(html, 'dolar'),
+    eur_ves: parseTasaBcv(html, 'euro'),
+    fecha_valor: fechaValor || null,
+    actualizado_en: new Date().toISOString(),
+    fuente: 'Banco Central de Venezuela'
+  };
+  tasaBcvCache = tasas;
+  tasaBcvFetchedAt = Date.now();
+  return tasas;
+}
+
+exports.obtenerDatosTasasBcv = obtenerDatosTasasBcv;
+
+exports.obtenerTasasBcv = async (req, res) => {
+  try {
+    return res.json({ success: true, data: await obtenerDatosTasasBcv() });
+  } catch (error) {
+    console.error('Error en obtenerTasasBcv [BCV]:', error);
+    return res.status(502).json({
+      success: false,
+      error: 'No fue posible consultar la tasa de referencia del BCV.'
+    });
+  }
+};
+
+exports.parseTasasBcv = html => ({
+  usd_ves: parseTasaBcv(html, 'dolar'),
+  eur_ves: parseTasaBcv(html, 'euro'),
+  fecha_valor: html.match(/Fecha\s+Valor:\s*(?:<[^>]*>\s*)*([^<]+)/i)?.[1]?.replace(/\s+/g, ' ').trim() || null
+});
+
+// 1. Obtener o crear configuración global de la empresa
+exports.obtenerConfiguracion = async (req, res) => {
+  const tenant_id = req.user.tenant_id;
+
+  try {
+    let result = await db.query(
+      `SELECT c.*, t.nombre_empresa, t.plan 
+       FROM configuracion_empresa c
+       RIGHT JOIN tenants t ON c.tenant_id = t.id
+       WHERE t.id = $1`,
+      [tenant_id]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, error: 'Empresa no encontrada.' });
+    }
+
+    res.json({ success: true, data: result.rows[0] });
+  } catch (error) {
+    console.error('Error en obtenerConfiguracion [Fligo]:', error);
+    res.status(500).json({ success: false, error: 'Error al obtener la configuración de la empresa.' });
+  }
+};
+
+// 2. Actualizar configuración de la empresa (Moneda, Tasa, Impuestos)
+exports.actualizarConfiguracion = async (req, res) => {
+  const tenant_id = req.user.tenant_id;
+  const { nombre_empresa, telefono_contacto, logo_url, moneda_principal, simbolo_moneda, impuesto_defecto, tasa_cambio, direccion_fiscal, documento_fiscal, margen_ganancia_defecto } = req.body;
+
+  try {
+    try {
+      await db.query(`ALTER TABLE configuracion_empresa ADD COLUMN IF NOT EXISTS telefono_contacto VARCHAR(30);`);
+      await db.query(`ALTER TABLE configuracion_empresa ADD COLUMN IF NOT EXISTS margen_ganancia_defecto DECIMAL(5, 2) DEFAULT 30.00;`);
+    } catch (migErr) {
+      console.error('Aviso de migración automática:', migErr.message);
+    }
+
+    if (nombre_empresa) {
+      await db.query(`UPDATE tenants SET nombre_empresa = $1 WHERE id = $2`, [nombre_empresa, tenant_id]);
+    }
+    const result = await db.query(
+      `INSERT INTO configuracion_empresa (tenant_id, logo_url, moneda_principal, simbolo_moneda, impuesto_defecto, tasa_cambio, direccion_fiscal, documento_fiscal, telefono_contacto, margen_ganancia_defecto)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       ON CONFLICT (tenant_id) DO UPDATE SET
+         logo_url = COALESCE(EXCLUDED.logo_url, configuracion_empresa.logo_url),
+         moneda_principal = COALESCE(EXCLUDED.moneda_principal, configuracion_empresa.moneda_principal),
+         simbolo_moneda = COALESCE(EXCLUDED.simbolo_moneda, configuracion_empresa.simbolo_moneda),
+         impuesto_defecto = COALESCE(EXCLUDED.impuesto_defecto, configuracion_empresa.impuesto_defecto),
+         tasa_cambio = COALESCE(EXCLUDED.tasa_cambio, configuracion_empresa.tasa_cambio),
+         direccion_fiscal = COALESCE(EXCLUDED.direccion_fiscal, configuracion_empresa.direccion_fiscal),
+         documento_fiscal = COALESCE(EXCLUDED.documento_fiscal, configuracion_empresa.documento_fiscal),
+         telefono_contacto = COALESCE(EXCLUDED.telefono_contacto, configuracion_empresa.telefono_contacto),
+         margen_ganancia_defecto = COALESCE(EXCLUDED.margen_ganancia_defecto, configuracion_empresa.margen_ganancia_defecto),
+         actualizado_en = CURRENT_TIMESTAMP
+       RETURNING *`,
+      [tenant_id, logo_url || null, moneda_principal || 'USD', simbolo_moneda || '$', impuesto_defecto || 16.00, tasa_cambio || 1.0000, direccion_fiscal || null, documento_fiscal || null, telefono_contacto || null, margen_ganancia_defecto || 30.00]
+    );
+
+    res.json({
+      success: true,
+      message: 'Configuración de la empresa actualizada con éxito en Fligo.',
+      data: result.rows[0]
+    });
+  } catch (error) {
+    console.error('Error en actualizarConfiguracion [Fligo]:', error);
+    res.status(500).json({ success: false, error: 'Error al guardar la configuración: ' + error.message });
+  }
+};
+
+// 3. Crear nueva Sucursal / Tienda en la Empresa
+exports.crearTienda = async (req, res) => {
+  const { nombre, direccion, telefono } = req.body;
+  const tenant_id = req.user.tenant_id;
+
+  if (!nombre) {
+    return res.status(400).json({ success: false, error: 'El nombre de la tienda es obligatorio.' });
+  }
+
+  try {
+    const result = await db.query(
+      `INSERT INTO tiendas (tenant_id, nombre, direccion, telefono)
+       VALUES ($1, $2, $3, $4)
+       RETURNING *`,
+      [tenant_id, nombre, direccion || null, telefono || null]
+    );
+
+    res.status(201).json({
+      success: true,
+      message: 'Nueva tienda registrada en Fligo.',
+      data: result.rows[0]
+    });
+  } catch (error) {
+    console.error('Error en crearTienda [Fligo]:', error);
+    res.status(500).json({ success: false, error: 'Error al crear la tienda.' });
+  }
+};
+
+// 4. Listar todas las tiendas de la empresa
+exports.obtenerTiendas = async (req, res) => {
+  const tenant_id = req.user.tenant_id;
+
+  try {
+    const result = await db.query(
+      `SELECT * FROM tiendas WHERE tenant_id = $1 AND activa = TRUE ORDER BY creado_en ASC`,
+      [tenant_id]
+    );
+
+    res.json({ success: true, data: result.rows });
+  } catch (error) {
+    console.error('Error en obtenerTiendas [Fligo]:', error);
+    res.status(500).json({ success: false, error: 'Error al obtener la lista de tiendas.' });
+  }
+};
+
+exports.obtenerVersionApp = async (req, res) => {
+  return res.json({
+    success: true,
+    data: {
+      version_code: Number(process.env.LATEST_VERSION_CODE || 2),
+      version_name: process.env.LATEST_VERSION_NAME || "1.1.0",
+      apk_url: process.env.LATEST_APK_URL || "https://github.com/andersongt540/fliigo-apk/releases/download/v0.0.6/app-release.apk",
+      novedades: process.env.LATEST_NOVEDADES || "Actualización disponible con mejoras en deudas, pagos y liquidación.",
+      forzar_actualizacion: process.env.FORZAR_ACTUALIZACION === 'true'
+    }
+  });
+};
+</file>
+
 <file path="src/controllers/ventaController.js">
 const db = require('../config/db');
-const { obtenerDatosTasasBcv } = require('./configuracionController');
+const configuracionController = require('./configuracionController');
+const { activeClient, activeStore, isUuid } = require('../utils/tenantValidation');
+
+async function obtenerTasaTenant(clientOrDb, tenant_id) {
+  try {
+    const configRes = await clientOrDb.query(
+      'SELECT tasa_cambio, moneda_principal FROM configuracion_empresa WHERE tenant_id = $1',
+      [tenant_id]
+    );
+    const empresaTasa = configRes.rows[0]?.tasa_cambio ? Number(configRes.rows[0].tasa_cambio) : 1.0;
+    const monedaPrincipal = configRes.rows[0]?.moneda_principal || 'USD';
+    const bcv = await configuracionController.obtenerDatosTasasBcv();
+    const usd_ves = (empresaTasa > 1.0) ? empresaTasa : bcv.usd_ves;
+    const eur_ves = (empresaTasa > 1.0) ? empresaTasa * (bcv.eur_ves / bcv.usd_ves) : bcv.eur_ves;
+    const tasaPrincipal = (monedaPrincipal.toUpperCase() === 'EUR') ? eur_ves : usd_ves;
+    return { usd_ves, eur_ves, tasa_principal: tasaPrincipal, moneda_principal: monedaPrincipal, fuente: empresaTasa > 1.0 ? 'Configuración de Empresa' : bcv.fuente };
+  } catch (error) {
+    console.error('Error resolviendo tasa tenant:', error);
+    const bcv = await configuracionController.obtenerDatosTasasBcv();
+    return { usd_ves: bcv.usd_ves, eur_ves: bcv.eur_ves, tasa_principal: bcv.usd_ves, moneda_principal: 'USD', fuente: bcv.fuente };
+  }
+}
 
 // 1. Crear Venta Directa (POS Móvil / Web) con descuento automático de Stock
 exports.registrarVenta = async (req, res) => {
@@ -2558,10 +3192,18 @@ exports.registrarVenta = async (req, res) => {
   const tenant_id = req.user.tenant_id;
   const targetTiendaId = tienda_id || req.user.tienda_id;
   const metodosPermitidos = new Set(['EFECTIVO', 'PAGO_MOVIL', 'TRANSFERENCIA', 'TARJETA', 'DIVISA']);
+  const esCredito = metodo_pago === 'CREDITO';
   let pagosValidados = null;
   let tasaPago = null;
   let igtfUsd = 0;
   let vueltoValidado = null;
+
+  try {
+    tasaPago = await obtenerTasaTenant(db, tenant_id);
+  } catch (error) {
+    console.error('Error en registrarVenta [Tasa]:', error);
+    tasaPago = { usd_ves: 1.0, eur_ves: 1.0, fuente: 'Fallback' };
+  }
 
   if (vuelto !== undefined) {
     const legacyChange = vuelto && ['VES', 'USD'].includes(vuelto.moneda);
@@ -2571,6 +3213,10 @@ exports.registrarVenta = async (req, res) => {
       return res.status(400).json({ success: false, error: 'El vuelto en dólares y bolívares debe tener montos válidos no negativos.' });
     }
     vueltoValidado = { usd, ves };
+  }
+
+  if (esCredito && (pagos !== undefined || !cliente_id)) {
+    return res.status(400).json({ success: false, error: 'Las ventas a crédito requieren un cliente y no pueden incluir pagos al registrarlas.' });
   }
 
   if (pagos !== undefined) {
@@ -2583,7 +3229,7 @@ exports.registrarVenta = async (req, res) => {
       return res.status(400).json({ success: false, error: 'Debes indicar al menos un método de pago válido y su monto.' });
     }
     try {
-      tasaPago = await obtenerDatosTasasBcv();
+      tasaPago = await configuracionController.obtenerDatosTasasBcv();
     } catch (error) {
       console.error('Error en registrarVenta [BCV]:', error);
       return res.status(502).json({ success: false, error: 'No se pudo consultar la tasa BCV para convertir el pago y calcular el IGTF.' });
@@ -2614,19 +3260,51 @@ exports.registrarVenta = async (req, res) => {
   if (!productos || !Array.isArray(productos) || productos.length === 0) {
     return res.status(400).json({ success: false, error: 'La venta debe contener al menos un producto.' });
   }
+  if (productos.length > 100 || productos.some(item =>
+    !item || !isUuid(item.producto_id) || !Number.isInteger(Number(item.cantidad)) || Number(item.cantidad) <= 0 || Number(item.cantidad) > 2147483647
+    || (item.precio_unitario !== undefined && (item.precio_unitario === null || item.precio_unitario === '' || !Number.isFinite(Number(item.precio_unitario)) || Number(item.precio_unitario) < 0 || Number(item.precio_unitario) > 9999999999.99))
+  )) {
+    return res.status(400).json({ success: false, error: 'Cada producto debe tener un identificador, una cantidad entera positiva y un precio válido.' });
+  }
 
-  if (!metodo_pago && !pagosValidados) {
+  if ((!metodo_pago || (!esCredito && !metodosPermitidos.has(metodo_pago))) && !pagosValidados) {
     return res.status(400).json({ success: false, error: 'Debes especificar el método de pago.' });
   }
 
   if (!targetTiendaId) {
     return res.status(400).json({ success: false, error: 'Debes especificar la tienda donde se realiza la venta.' });
   }
+  if (!isUuid(targetTiendaId) || (cliente_id && !isUuid(cliente_id)) || (cotizacion_id && !isUuid(cotizacion_id))) {
+    return res.status(400).json({ success: false, error: 'La sucursal, el cliente o el presupuesto indicado no tiene un identificador válido.' });
+  }
 
   const client = await db.pool.connect();
 
   try {
     await client.query('BEGIN');
+
+    if (!(await activeStore(client, tenant_id, targetTiendaId))
+      || (req.user.rol === 'EMPLOYEE' && targetTiendaId !== req.user.tienda_id)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, error: 'La tienda seleccionada no pertenece a la empresa, está inactiva o no está asignada a este usuario.' });
+    }
+
+    if (cliente_id && !(await activeClient(client, tenant_id, cliente_id))) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, error: 'El cliente seleccionado no existe o no pertenece a la empresa.' });
+    }
+
+    if (cotizacion_id) {
+      const cotizacionRes = await client.query(
+        `SELECT id FROM cotizaciones
+         WHERE id = $1 AND tenant_id = $2 AND tienda_id = $3 AND estado <> 'CONVERTIDA'`,
+        [cotizacion_id, tenant_id, targetTiendaId]
+      );
+      if (!cotizacionRes.rows.length) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ success: false, error: 'El presupuesto no existe en esta empresa o sucursal, o ya fue convertido.' });
+      }
+    }
 
     let subtotalCalculado = 0;
     const itemsProcesados = [];
@@ -2636,7 +3314,7 @@ exports.registrarVenta = async (req, res) => {
       const prodRes = await client.query(
         `SELECT p.id, p.precio_base, COALESCE(i.stock_actual, 0) as stock_actual
          FROM productos p
-         LEFT JOIN inventario_tienda i ON p.id = i.producto_id AND i.tienda_id = $1
+         LEFT JOIN inventario_tienda i ON p.id = i.producto_id AND i.tienda_id = $1 AND i.tenant_id = $3
          WHERE p.id = $2 AND p.tenant_id = $3 AND p.activo = TRUE
          FOR UPDATE OF p`,
         [targetTiendaId, item.producto_id, tenant_id]
@@ -2649,21 +3327,22 @@ exports.registrarVenta = async (req, res) => {
 
       const prod = prodRes.rows[0];
 
-      if (prod.stock_actual < item.cantidad) {
+      const cantidad = Number(item.cantidad);
+      if (prod.stock_actual < cantidad) {
         await client.query('ROLLBACK');
         return res.status(400).json({ 
           success: false, 
-          error: `Stock insuficiente para el producto ID ${item.producto_id}. Disponible: ${prod.stock_actual}, Solicitado: ${item.cantidad}` 
+          error: `Stock insuficiente para el producto ID ${item.producto_id}. Disponible: ${prod.stock_actual}, Solicitado: ${cantidad}`
         });
       }
 
-      const precioUnitario = item.precio_unitario !== undefined ? item.precio_unitario : parseFloat(prod.precio_base);
-      const subtotalItem = precioUnitario * item.cantidad;
+      const precioUnitario = item.precio_unitario !== undefined ? Number(item.precio_unitario) : Number(prod.precio_base);
+      const subtotalItem = precioUnitario * cantidad;
       subtotalCalculado += subtotalItem;
 
       itemsProcesados.push({
         producto_id: prod.id,
-        cantidad: item.cantidad,
+        cantidad,
         precio_unitario: precioUnitario,
         subtotal: subtotalItem,
         stock_actual: prod.stock_actual
@@ -2672,32 +3351,39 @@ exports.registrarVenta = async (req, res) => {
 
     const impuestoBase = Number(impuesto);
     const descuentoVenta = Number(descuento);
-    if (!Number.isFinite(impuestoBase) || impuestoBase < 0 || !Number.isFinite(descuentoVenta) || descuentoVenta < 0) {
+    if (!Number.isFinite(impuestoBase) || impuestoBase < 0 || impuestoBase > 9999999999.99
+      || !Number.isFinite(descuentoVenta) || descuentoVenta < 0 || descuentoVenta > 9999999999.99) {
       await client.query('ROLLBACK');
       return res.status(400).json({ success: false, error: 'El impuesto y el descuento deben ser montos válidos no negativos.' });
     }
+    const tasaReferencia = tasaPago.tasa_principal || tasaPago.usd_ves;
     if (pagosValidados) {
-      let baseDivisaRestante = Math.max(0, Math.round((subtotalCalculado + impuestoBase - descuentoVenta) * tasaPago.usd_ves * 100));
+      let baseDivisaRestante = Math.max(0, Math.round((subtotalCalculado + impuestoBase - descuentoVenta) * tasaReferencia * 100));
       let igtfUsdCentimos = 0;
       pagosValidados.forEach(pago => {
         if (pago.metodo_pago !== 'DIVISA') return;
         const baseIgtfCentimos = Math.min(pago.monto_bs_centimos, baseDivisaRestante);
         baseDivisaRestante -= baseIgtfCentimos;
         pago.igtf_bs_centimos = Math.round(baseIgtfCentimos * 0.03);
-        igtfUsdCentimos += Math.round(pago.igtf_bs_centimos / tasaPago.usd_ves);
+        igtfUsdCentimos += Math.round(pago.igtf_bs_centimos / tasaReferencia);
       });
       igtfUsd = igtfUsdCentimos / 100;
     }
     const totalCalculado = subtotalCalculado + impuestoBase + igtfUsd - descuentoVenta;
+    if (!Number.isFinite(totalCalculado) || totalCalculado <= 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, error: 'El total de la venta debe ser un monto válido mayor que cero.' });
+    }
     if (pagosValidados) {
-      const montoPagadoCentavos = pagosValidados.reduce((total, pago) => total + pago.monto_usd_centimos, 0);
+      const totalDueBsCentimos = Math.round(totalCalculado * tasaReferencia * 100);
+      const montoPagadoBsCentimos = pagosValidados.reduce((total, pago) => total + pago.monto_bs_centimos, 0);
       const vueltoBsCentimos = vueltoValidado
-        ? Math.round(vueltoValidado.usd * tasaPago.usd_ves * 100) + Math.round(vueltoValidado.ves * 100)
+        ? Math.round(vueltoValidado.usd * tasaReferencia * 100) + Math.round(vueltoValidado.ves * 100)
         : 0;
-      const vueltoUsdCentimos = Math.round(vueltoBsCentimos / tasaPago.usd_ves);
-      if (vueltoUsdCentimos > montoPagadoCentavos || Math.abs(montoPagadoCentavos - vueltoUsdCentimos - Math.round(totalCalculado * 100)) > 1) {
+      const diferenciaBsCentimos = totalDueBsCentimos - (montoPagadoBsCentimos - vueltoBsCentimos);
+      if (diferenciaBsCentimos > 500) {
         await client.query('ROLLBACK');
-        return res.status(400).json({ success: false, error: 'Los montos recibidos menos el vuelto deben cubrir exactamente el total de la venta y el IGTF.' });
+        return res.status(400).json({ success: false, error: 'Los montos recibidos menos el vuelto deben cubrir el total de la venta.' });
       }
     }
     const metodoPagoVenta = pagosValidados
@@ -2718,10 +3404,10 @@ exports.registrarVenta = async (req, res) => {
 
     // Insertar Cabecera de Venta
     const ventaRes = await client.query(
-      `INSERT INTO ventas (tenant_id, tienda_id, cliente_id, usuario_id, cotizacion_id, metodo_pago, subtotal, impuesto, descuento, total, notas)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+      `INSERT INTO ventas (tenant_id, tienda_id, cliente_id, usuario_id, cotizacion_id, metodo_pago, subtotal, impuesto, descuento, total, notas, estado_pago, saldo_pendiente)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
        RETURNING *`,
-      [tenant_id, targetTiendaId, cliente_id || null, req.user.user_id, cotizacion_id || null, metodoPagoVenta, subtotalCalculado, impuestoBase + igtfUsd, descuentoVenta, totalCalculado, notasVenta]
+      [tenant_id, targetTiendaId, cliente_id || null, req.user.user_id, cotizacion_id || null, metodoPagoVenta, subtotalCalculado, impuestoBase + igtfUsd, descuentoVenta, totalCalculado, notasVenta, esCredito ? 'PENDIENTE' : 'PAGADA', esCredito ? totalCalculado : 0]
     );
 
     const nuevaVenta = ventaRes.rows[0];
@@ -2777,6 +3463,179 @@ exports.registrarVenta = async (req, res) => {
   }
 };
 
+exports.liquidarDeuda = async (req, res) => {
+  const { id } = req.params;
+  const { metodo_pago, pagos, moneda, monto } = req.body || {};
+  const metodosPermitidos = new Set(['EFECTIVO', 'PAGO_MOVIL', 'TRANSFERENCIA', 'TARJETA', 'DIVISA']);
+  const metodosLegacy = new Set(['EFECTIVO', 'PAGO_MOVIL', 'TRANSFERENCIA', 'TARJETA', 'DIVISA USD', 'DIVISA EUR']);
+  const pagosNuevos = pagos !== undefined;
+  const metodoLegacy = metodo_pago === 'DIVISA' && ['USD', 'EUR'].includes(moneda)
+    ? `DIVISA ${moneda}`
+    : metodo_pago;
+  const pagosValidados = pagosNuevos
+    ? pagos
+    : monto !== undefined
+      ? [{ metodo_pago, moneda, monto }]
+      : null;
+
+  if (!isUuid(id) || (pagosNuevos
+    ? !Array.isArray(pagosValidados) || pagosValidados.length === 0 || pagosValidados.length > 20
+      || pagosValidados.some(pago => !pago || !metodosPermitidos.has(pago.metodo_pago)
+        || !Number.isFinite(Number(pago.monto)) || Number(pago.monto) <= 0
+        || (pago.moneda !== undefined && !['VES', 'USD', 'EUR'].includes(pago.moneda))
+        || (pago.metodo_pago === 'DIVISA' && !['USD', 'EUR'].includes(pago.moneda))
+        || (pago.metodo_pago !== 'DIVISA' && pago.moneda !== undefined && pago.moneda !== 'VES'))
+    : pagosValidados
+      ? !metodosPermitidos.has(metodo_pago) || !Number.isFinite(Number(monto)) || Number(monto) <= 0
+        || (moneda !== undefined && !['VES', 'USD', 'EUR'].includes(moneda))
+        || (metodo_pago === 'DIVISA' && !['USD', 'EUR'].includes(moneda))
+        || (metodo_pago !== 'DIVISA' && moneda !== undefined && moneda !== 'VES')
+      : !metodosLegacy.has(metodoLegacy))) {
+    return res.status(400).json({ success: false, error: 'La venta o los métodos y montos de pago indicados no son válidos.' });
+  }
+
+  let tasas;
+  try {
+    tasas = await obtenerTasaTenant(db, req.user.tenant_id);
+  } catch (error) {
+    console.error('Error en liquidarDeuda [Tasa]:', error);
+    tasas = { usd_ves: 1.0, eur_ves: 1.0, fuente: 'Fallback' };
+  }
+
+  let client;
+  try {
+    client = await db.pool.connect();
+    await client.query('BEGIN');
+    const ventaResult = await client.query(
+      `SELECT id, tienda_id, estado, estado_pago, total, saldo_pendiente
+       FROM ventas
+       WHERE id = $1 AND tenant_id = $2
+       FOR UPDATE`,
+      [id, req.user.tenant_id]
+    );
+    const venta = ventaResult.rows[0];
+    if (!venta || (req.user.rol === 'EMPLOYEE' && venta.tienda_id !== req.user.tienda_id)) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, error: 'La venta no existe o no está disponible en esta sucursal.' });
+    }
+    if (venta.estado_pago !== 'PENDIENTE') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ success: false, error: 'Esta deuda ya fue liquidada.' });
+    }
+    if (venta.estado === 'ANULADA') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ success: false, error: 'No se puede liquidar una venta anulada.' });
+    }
+
+    const saldoUsdCentimos = Math.round(Number(venta.saldo_pendiente ?? venta.total) * 100);
+    if (!Number.isFinite(saldoUsdCentimos) || saldoUsdCentimos <= 0) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ success: false, error: 'Esta deuda no tiene un saldo válido para liquidar.' });
+    }
+
+    let metodoPagoFinal = metodoLegacy;
+    let igtfUsdCentimos = 0;
+    let igtfBsCentimos = 0;
+    let pagosNota = null;
+    let montoPagadoUsdCentimos = 0;
+
+    if (pagosValidados) {
+      const tasaUsd = Number(tasas.usd_ves);
+      const saldoBsCentimos = Math.round(saldoUsdCentimos * tasaUsd);
+      let baseDivisaRestanteCentimos = saldoBsCentimos;
+      let montoPagadoBsCentimos = 0;
+      const pagosConvertidos = pagosValidados.map(pago => {
+        const monedaPago = pago.moneda || (pago.metodo_pago === 'DIVISA' ? 'USD' : 'VES');
+        const montoPagoCentimos = Math.round(Number(pago.monto) * 100);
+        const tasaMoneda = monedaPago === 'EUR' ? Number(tasas.eur_ves) : monedaPago === 'USD' ? tasaUsd : 1;
+        const montoBsCentimos = monedaPago === 'VES'
+          ? montoPagoCentimos
+          : Math.round(montoPagoCentimos * tasaMoneda);
+        const baseIgtfCentimos = pago.metodo_pago === 'DIVISA'
+          ? Math.min(montoBsCentimos, baseDivisaRestanteCentimos)
+          : 0;
+        baseDivisaRestanteCentimos -= baseIgtfCentimos;
+        const pagoIgtfBsCentimos = pago.metodo_pago === 'DIVISA' ? Math.round(baseIgtfCentimos * 0.03) : 0;
+        igtfBsCentimos += pagoIgtfBsCentimos;
+        igtfUsdCentimos += Math.round(pagoIgtfBsCentimos / tasaUsd);
+        montoPagadoBsCentimos += montoBsCentimos;
+        return {
+          ...pago,
+          moneda: monedaPago,
+          monto: Number(pago.monto),
+          montoBsCentimos,
+          igtfBsCentimos: pagoIgtfBsCentimos
+        };
+      });
+
+      montoPagadoUsdCentimos = Math.round(montoPagadoBsCentimos / tasaUsd);
+      const totalDebidoBsCentimos = saldoBsCentimos + igtfBsCentimos;
+
+      if (montoPagadoBsCentimos > totalDebidoBsCentimos + 100) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          success: false,
+          error: `El monto pagado excede el saldo pendiente (${(totalDebidoBsCentimos / 100).toFixed(2)} Bs).`
+        });
+      }
+
+      metodoPagoFinal = pagosConvertidos.length === 1
+        ? pagosConvertidos[0].metodo_pago === 'DIVISA'
+          ? `DIVISA ${pagosConvertidos[0].moneda}`
+          : pagosConvertidos[0].metodo_pago
+        : 'MIXTO';
+      pagosNota = `Abono/Pago: ${pagosConvertidos.map(pago =>
+        `${pago.metodo_pago}${pago.metodo_pago === 'DIVISA' ? ` ${pago.moneda}` : ''} ${pago.monto.toFixed(2)} ${pago.moneda}`
+      ).join('; ')}.`;
+    } else if (metodoLegacy.startsWith('DIVISA ')) {
+      const tasaUsd = Number(tasas.usd_ves);
+      const montoPagoNum = Number(monto);
+      montoPagadoUsdCentimos = metodoLegacy.startsWith('DIVISA') ? Math.round(montoPagoNum * 100) : Math.round((montoPagoNum / tasaUsd) * 100);
+      const baseBsCentimos = Math.round(saldoUsdCentimos * tasaUsd);
+      igtfBsCentimos = Math.round(baseBsCentimos * 0.03);
+      igtfUsdCentimos = Math.round(igtfBsCentimos / tasaUsd);
+    } else {
+      const tasaUsd = Number(tasas.usd_ves);
+      const montoPagoNum = Number(monto);
+      montoPagadoUsdCentimos = Math.round((montoPagoNum / tasaUsd) * 100);
+    }
+
+    const igtfUsd = igtfUsdCentimos / 100;
+    const igtfBs = igtfBsCentimos / 100;
+
+    const principalPagadoCentimos = Math.min(saldoUsdCentimos, montoPagadoUsdCentimos);
+    const nuevoSaldoUsdCentimos = Math.max(0, saldoUsdCentimos - principalPagadoCentimos);
+    const nuevoSaldoUsd = nuevoSaldoUsdCentimos / 100;
+    const esPagadaCompletamente = nuevoSaldoUsd <= 0.01;
+
+    const notaPago = [
+      `Abono registrado con ${metodoPagoFinal} el ${new Date().toISOString()}.`,
+      pagosNota,
+      igtfUsd > 0 ? `IGTF 3%: Bs. ${igtfBs.toFixed(2)} (USD ${igtfUsd.toFixed(2)}).` : null,
+      esPagadaCompletamente ? 'Deuda liquidada en su totalidad.' : `Saldo pendiente restante: USD ${nuevoSaldoUsd.toFixed(2)}.`
+    ].filter(Boolean).join(' \n ');
+
+    const result = await client.query(
+      `UPDATE ventas
+       SET metodo_pago = $1, impuesto = COALESCE(impuesto, 0) + $2, total = total + $2,
+           estado_pago = CASE WHEN $3::numeric <= 0.01 THEN 'PAGADA' ELSE 'PENDIENTE' END,
+           saldo_pendiente = $3,
+           notas = CONCAT_WS(E'\\n', NULLIF(notas, ''), NULLIF($4::text, ''))
+       WHERE id = $5 AND tenant_id = $6
+       RETURNING *`,
+      [metodoPagoFinal, igtfUsd, nuevoSaldoUsd, notaPago, id, req.user.tenant_id]
+    );
+    await client.query('COMMIT');
+    res.json({ success: true, message: esPagadaCompletamente ? 'Deuda liquidada correctamente.' : 'Abono parcial registrado correctamente.', igtf_bs: igtfBs, data: result.rows[0] });
+  } catch (error) {
+    if (client) await client.query('ROLLBACK');
+    console.error('Error en liquidarDeuda [Fligo]:', error);
+    res.status(500).json({ success: false, error: 'No se pudo liquidar la deuda.' });
+  } finally {
+    client?.release();
+  }
+};
+
 // 2. Crear Cotización / Presupuesto
 exports.crearCotizacion = async (req, res) => {
   const { cliente_id, productos, descuento = 0, impuesto = 0, notas, tienda_id } = req.body;
@@ -2807,7 +3666,7 @@ exports.crearCotizacion = async (req, res) => {
       'SELECT id FROM tiendas WHERE id = $1 AND tenant_id = $2 AND activa = TRUE',
       [targetTiendaId, tenant_id]
     );
-    if (tiendaRes.rows.length === 0) {
+    if (tiendaRes.rows.length === 0 || (req.user.rol === 'EMPLOYEE' && targetTiendaId !== req.user.tienda_id)) {
       await client.query('ROLLBACK');
       return res.status(400).json({ success: false, error: 'La tienda seleccionada no pertenece a la empresa o está inactiva.' });
     }
@@ -2900,9 +3759,9 @@ exports.obtenerCotizaciones = async (req, res) => {
   const tenant_id = req.user.tenant_id;
   const pageValue = Number.parseInt(req.query.page, 10);
   const limitValue = Number.parseInt(req.query.limit, 10);
-  const page = Number.isInteger(pageValue) && pageValue > 0 ? pageValue : 1;
-  const limit = Number.isInteger(limitValue) && limitValue > 0 ? Math.min(limitValue, 100) : 100;
-  const offset = (page - 1) * limit;
+  const safePage = Number.isInteger(pageValue) && pageValue > 0 ? pageValue : 1;
+  const safeLimit = Number.isInteger(limitValue) && limitValue > 0 ? Math.min(limitValue, 100) : 100;
+  const offset = (safePage - 1) * safeLimit;
   const params = [tenant_id];
   const conditions = ['c.tenant_id = $1'];
 
@@ -2922,9 +3781,9 @@ exports.obtenerCotizaciones = async (req, res) => {
       `SELECT c.*, cl.nombre AS nombre_cliente, u.nombre AS nombre_vendedor, t.nombre AS nombre_tienda,
               COALESCE(d.productos, '[]'::json) AS productos
        FROM cotizaciones c
-       LEFT JOIN clientes cl ON c.cliente_id = cl.id
-       LEFT JOIN usuarios u ON c.usuario_id = u.id
-       LEFT JOIN tiendas t ON c.tienda_id = t.id
+      LEFT JOIN clientes cl ON c.cliente_id = cl.id AND cl.tenant_id = c.tenant_id
+      LEFT JOIN usuarios u ON c.usuario_id = u.id AND u.tenant_id = c.tenant_id
+      LEFT JOIN tiendas t ON c.tienda_id = t.id AND t.tenant_id = c.tenant_id
        LEFT JOIN LATERAL (
          SELECT json_agg(json_build_object(
            'producto_id', dc.producto_id,
@@ -2934,16 +3793,16 @@ exports.obtenerCotizaciones = async (req, res) => {
            'subtotal', dc.subtotal
          ) ORDER BY dc.id) AS productos
          FROM detalle_cotizacion dc
-         LEFT JOIN productos p ON dc.producto_id = p.id
+         LEFT JOIN productos p ON dc.producto_id = p.id AND p.tenant_id = c.tenant_id
          WHERE dc.cotizacion_id = c.id
        ) d ON TRUE
        WHERE ${conditions.join(' AND ')}
        ORDER BY c.creado_en DESC
        LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
-      [...params, limit, offset]
+      [...params, safeLimit, offset]
     );
 
-    res.json({ success: true, data: result.rows, page, limit });
+    res.json({ success: true, data: result.rows, page: safePage, limit: safeLimit });
   } catch (error) {
     console.error('Error en obtenerCotizaciones [Fligo]:', error);
     res.status(500).json({ success: false, error: 'Error al consultar los presupuestos.' });
@@ -2993,13 +3852,17 @@ exports.actualizarEstadoCotizacion = async (req, res) => {
 // 3. Listar Ventas por Tienda con Filtros
 exports.obtenerVentas = async (req, res) => {
   const tenant_id = req.user.tenant_id;
-  const { tienda_id, fecha_inicio, fecha_fin, page = 1, limit = 20 } = req.query;
+  const { tienda_id, fecha_inicio, fecha_fin, estado_pago } = req.query;
+  const pageValue = Number.parseInt(req.query.page, 10);
+  const limitValue = Number.parseInt(req.query.limit, 10);
+  const safePage = Number.isInteger(pageValue) && pageValue > 0 ? pageValue : 1;
+  const safeLimit = Number.isInteger(limitValue) && limitValue > 0 ? Math.min(limitValue, 100) : 20;
 
   const targetTiendaId = (req.user.rol === 'EMPLOYEE' && req.user.tienda_id)
     ? req.user.tienda_id
     : (tienda_id || req.user.tienda_id);
 
-  const offset = (page - 1) * limit;
+  const offset = (safePage - 1) * safeLimit;
   let params = [tenant_id];
   let conditions = ['v.tenant_id = $1'];
 
@@ -3018,35 +3881,113 @@ exports.obtenerVentas = async (req, res) => {
     conditions.push(`v.creado_en <= $${params.length}`);
   }
 
+  if (estado_pago !== undefined) {
+    if (!['PENDIENTE', 'PAGADA'].includes(estado_pago)) {
+      return res.status(400).json({ success: false, error: 'El estado de pago solicitado no es válido.' });
+    }
+    params.push(estado_pago);
+    conditions.push(`v.estado_pago = $${params.length}`);
+  }
+
   const whereClause = conditions.join(' AND ');
 
   try {
     const query = `
       SELECT v.*, 
              c.nombre as nombre_cliente, 
+             c.telefono as telefono_cliente,
+             c.documento_identidad as documento_cliente,
              u.nombre as nombre_vendedor,
              t.nombre as nombre_tienda
       FROM ventas v
-      LEFT JOIN clientes c ON v.cliente_id = c.id
-      LEFT JOIN usuarios u ON v.usuario_id = u.id
-      LEFT JOIN tiendas t ON v.tienda_id = t.id
+      LEFT JOIN clientes c ON v.cliente_id = c.id AND c.tenant_id = v.tenant_id
+      LEFT JOIN usuarios u ON v.usuario_id = u.id AND u.tenant_id = v.tenant_id
+      LEFT JOIN tiendas t ON v.tienda_id = t.id AND t.tenant_id = v.tenant_id
       WHERE ${whereClause}
-      ORDER BY v.creado_en DESC
+      ORDER BY v.creado_en ${estado_pago === 'PENDIENTE' ? 'ASC' : 'DESC'}, v.id ASC
       LIMIT $${params.length + 1} OFFSET $${params.length + 2}
     `;
 
-    const result = await db.query(query, [...params, limit, offset]);
+    const result = await db.query(query, [...params, safeLimit, offset]);
+    const ventas = result.rows;
+
+    if (ventas.length > 0) {
+      try {
+        const ventaIds = ventas.map(v => v.id);
+        const itemsRes = await db.query(
+          `SELECT dv.*, p.nombre as nombre_producto, p.codigo_sku
+           FROM detalle_venta dv
+           LEFT JOIN productos p ON dv.producto_id = p.id AND p.tenant_id = $2
+           WHERE dv.venta_id = ANY($1::uuid[])`,
+          [ventaIds, tenant_id]
+        );
+        const itemsByVenta = {};
+        itemsRes.rows.forEach(item => {
+          if (!itemsByVenta[item.venta_id]) itemsByVenta[item.venta_id] = [];
+          itemsByVenta[item.venta_id].push(item);
+        });
+        ventas.forEach(v => {
+          v.items = itemsByVenta[v.id] || [];
+        });
+      } catch (itemErr) {
+        console.error('Error al consultar items de ventas:', itemErr);
+        ventas.forEach(v => { v.items = []; });
+      }
+    }
 
     res.json({
       success: true,
-      data: result.rows,
-      page: parseInt(page),
-      limit: parseInt(limit)
+      data: ventas,
+      page: safePage,
+      limit: safeLimit
     });
 
   } catch (error) {
     console.error('Error en obtenerVentas [Fligo]:', error);
-    res.status(500).json({ success: false, error: 'Error al consultar el historial de ventas.' });
+    res.status(500).json({ success: false, error: 'Error al consultar el historial de ventas: ' + error.message });
+  }
+};
+
+exports.obtenerVentaPorId = async (req, res) => {
+  const { id } = req.params;
+  const tenant_id = req.user.tenant_id;
+
+  try {
+    const ventaRes = await db.query(
+      `SELECT v.*,
+              c.nombre as nombre_cliente,
+              c.telefono as telefono_cliente,
+              c.documento_identidad as documento_cliente,
+              c.email as email_cliente,
+              u.nombre as nombre_vendedor,
+              t.nombre as nombre_tienda
+       FROM ventas v
+       LEFT JOIN clientes c ON v.cliente_id = c.id AND c.tenant_id = v.tenant_id
+       LEFT JOIN usuarios u ON v.usuario_id = u.id AND u.tenant_id = v.tenant_id
+       LEFT JOIN tiendas t ON v.tienda_id = t.id AND t.tenant_id = v.tenant_id
+       WHERE v.id = $1 AND v.tenant_id = $2`,
+      [id, tenant_id]
+    );
+
+    if (!ventaRes.rows.length) {
+      return res.status(404).json({ success: false, error: 'Venta no encontrada.' });
+    }
+
+    const itemsRes = await db.query(
+      `SELECT dv.*, p.nombre as nombre_producto, p.codigo_sku
+       FROM detalle_venta dv
+       LEFT JOIN productos p ON dv.producto_id = p.id AND p.tenant_id = $2
+       WHERE dv.venta_id = $1`,
+      [id, tenant_id]
+    );
+
+    const ventaData = ventaRes.rows[0];
+    ventaData.items = itemsRes.rows;
+
+    return res.json({ success: true, data: ventaData });
+  } catch (error) {
+    console.error('Error en obtenerVentaPorId [Fligo]:', error);
+    return res.status(500).json({ success: false, error: 'Error al consultar el detalle de la venta.' });
   }
 };
 </file>

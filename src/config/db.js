@@ -5,7 +5,8 @@ const isProduction = process.env.NODE_ENV === 'production';
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: isProduction ? { rejectUnauthorized: process.env.PGSSL_REJECT_UNAUTHORIZED !== 'false' } : false
+  ssl: isProduction ? { rejectUnauthorized: process.env.PGSSL_REJECT_UNAUTHORIZED !== 'false' } : false,
+  max: Number(process.env.PG_POOL_MAX || (process.env.AWS_LAMBDA_FUNCTION_NAME ? 1 : 10))
 });
 
 pool.on('connect', () => {
