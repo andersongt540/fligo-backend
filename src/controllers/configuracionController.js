@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 
 const bcvCertificateAuthority = fs.readFileSync(
-  path.join(__dirname, '../certs/sectigo-public-server-authentication-ca-dv-r36.pem')
+  path.join(__dirname, '../certs/sectigo-public-server-authentication-ca-ov-r36.pem')
 );
 
 let tasaBcvCache = null;
