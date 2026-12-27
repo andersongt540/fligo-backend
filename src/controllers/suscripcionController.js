@@ -273,6 +273,36 @@ exports.renovarSuscripcionEmpresa = async (req, res) => {
   }
 };
 
+exports.toggleActivoEmpresa = async (req, res) => {
+  const { tenantId } = req.params;
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+    const tenantRes = await client.query('SELECT activo FROM tenants WHERE id = $1 FOR UPDATE', [tenantId]);
+    if (!tenantRes.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, error: 'Empresa no encontrada.' });
+    }
+    const nuevoActivo = !tenantRes.rows[0].activo;
+    const updateRes = await client.query(
+      'UPDATE tenants SET activo = $1 WHERE id = $2 RETURNING id, nombre_empresa, activo',
+      [nuevoActivo, tenantId]
+    );
+    await client.query('COMMIT');
+    return res.json({
+      success: true,
+      message: `Empresa ${nuevoActivo ? 'activada' : 'desactivada'} correctamente.`,
+      data: updateRes.rows[0]
+    });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Error en toggleActivoEmpresa [Fligo]:', error);
+    return res.status(500).json({ success: false, error: 'No se pudo cambiar el estatus de la empresa.' });
+  } finally {
+    client.release();
+  }
+};
+
 exports.revisarSolicitud = async (req, res) => {
   const { estado, comentario } = req.body;
   if (!['APROBADA', 'RECHAZADA'].includes(estado)) {
