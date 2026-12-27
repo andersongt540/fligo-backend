@@ -46,3 +46,18 @@ test('rejects an abono above the database-supported amount range', async () => {
 
   assert.equal(response.statusCode, 400);
 });
+
+test('rejects a blank unit cost rather than treating it as a free item', async () => {
+  const response = responseMock();
+  await proveedorController.registrarCompra({
+    params: { id: '11111111-1111-4111-8111-111111111111' },
+    body: {
+      tienda_id: '22222222-2222-4222-8222-222222222222',
+      modalidad: 'CREDITO',
+      productos: [{ producto_id: '33333333-3333-4333-8333-333333333333', cantidad: 1, costo_unitario: '' }]
+    },
+    user: { tenant_id: '44444444-4444-4444-8444-444444444444' }
+  }, response);
+
+  assert.equal(response.statusCode, 400);
+});

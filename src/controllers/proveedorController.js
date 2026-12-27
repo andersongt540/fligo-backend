@@ -5,6 +5,7 @@ const metodosPago = new Set(['EFECTIVO', 'TRANSFERENCIA', 'PAGO_MOVIL', 'TARJETA
 const maxAmountCents = 999999999999n;
 
 function cents(value) {
+  if (value === '' || value === null || value === undefined) return null;
   const amount = Number(value);
   if (!Number.isFinite(amount) || amount < 0 || amount > 9999999999.99) return null;
   return BigInt(Math.round(amount * 100));
