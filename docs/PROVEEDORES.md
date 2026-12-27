@@ -12,4 +12,4 @@ Después de ejecutar el SQL, despliega o reinicia el backend y recarga el panel.
 
 Las compras de contado quedan pagadas y registran el método de pago. Las compras a crédito mantienen saldo y una fecha de vencimiento opcional. Cada compra aumenta el inventario de la sucursal seleccionada y conserva el detalle para el historial. Los abonos reducen el saldo; al pagarse por completo, la compra cambia a pagada.
 
-Solo los roles `OWNER` y `MANAGER` pueden crear o editar proveedores, registrar mercancía, compras y abonos. Los productos asociados y el historial permanecen aislados por empresa.
+Los roles `OWNER`, `MANAGER` y `SUPERADMIN` pueden crear o editar proveedores, registrar mercancía, compras y abonos. Cada producto nuevo del inventario debe asociarse a un proveedor. Los productos asociados y el historial permanecen aislados por empresa.

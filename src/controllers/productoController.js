@@ -1,9 +1,9 @@
 const db = require('../config/db');
-const { activeProduct, activeStore } = require('../utils/tenantValidation');
+const { activeProduct, activeStore, isUuid } = require('../utils/tenantValidation');
 
 // 1. Crear producto e inicializar inventario en las tiendas
 exports.crearProducto = async (req, res) => {
-  const { codigo_sku, codigo_barras, nombre, descripcion, categoria, precio_base, costo, stock_inicial = 0, stock_minimo = 5, tienda_id } = req.body;
+  const { codigo_sku, codigo_barras, nombre, descripcion, categoria, precio_base, costo, stock_inicial = 0, stock_minimo = 5, tienda_id, proveedor_id, codigo_proveedor } = req.body;
   const tenant_id = req.user.tenant_id;
   const tiendaAsignada = tienda_id || req.user.tienda_id;
   const precioValidado = Number(precio_base);
@@ -11,8 +11,10 @@ exports.crearProducto = async (req, res) => {
   const stockInicialValidado = Number(stock_inicial);
   const stockMinimoValidado = Number(stock_minimo);
 
-  if (typeof codigo_sku !== 'string' || !codigo_sku.trim() || typeof nombre !== 'string' || !nombre.trim() || precio_base === undefined) {
-    return res.status(400).json({ success: false, error: 'SKU, nombre y precio base son obligatorios.' });
+  if (typeof codigo_sku !== 'string' || !codigo_sku.trim() || typeof nombre !== 'string' || !nombre.trim()
+    || precio_base === undefined || !isUuid(proveedor_id)
+    || (codigo_proveedor !== undefined && codigo_proveedor !== null && typeof codigo_proveedor !== 'string')) {
+    return res.status(400).json({ success: false, error: 'SKU, nombre, precio y un proveedor válido son obligatorios.' });
   }
   if (!Number.isFinite(precioValidado) || precioValidado < 0 || !Number.isFinite(costoValidado) || costoValidado < 0
     || !Number.isInteger(stockInicialValidado) || stockInicialValidado < 0
@@ -31,6 +33,15 @@ exports.crearProducto = async (req, res) => {
       return res.status(400).json({ success: false, error: 'La tienda seleccionada no pertenece a la empresa o no está asignada a este usuario.' });
     }
 
+    const proveedor = await client.query(
+      'SELECT id FROM proveedores WHERE id = $1 AND tenant_id = $2 AND activo = TRUE FOR SHARE',
+      [proveedor_id, tenant_id]
+    );
+    if (!proveedor.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, error: 'El proveedor seleccionado no existe en esta empresa.' });
+    }
+
     // Insertar Producto
     const productoRes = await client.query(
       `INSERT INTO productos (tenant_id, codigo_sku, codigo_barras, nombre, descripcion, categoria, precio_base, costo)
@@ -40,6 +51,12 @@ exports.crearProducto = async (req, res) => {
     );
 
     const nuevoProducto = productoRes.rows[0];
+
+    await client.query(
+      `INSERT INTO proveedor_productos (tenant_id, proveedor_id, producto_id, codigo_proveedor, costo_ultimo)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [tenant_id, proveedor_id, nuevoProducto.id, codigo_proveedor?.trim() || null, costoValidado]
+    );
 
     // Inicializar inventario en la tienda correspondiente si existe una tienda asignada
     if (tiendaAsignada) {
@@ -115,7 +132,13 @@ exports.obtenerProductos = async (req, res) => {
 
   try {
     let query = `
-      SELECT p.*, 
+      SELECT p.*,
+             COALESCE((
+               SELECT STRING_AGG(DISTINCT proveedor.nombre, ', ' ORDER BY proveedor.nombre)
+               FROM proveedor_productos pp
+               JOIN proveedores proveedor ON proveedor.id = pp.proveedor_id AND proveedor.tenant_id = pp.tenant_id
+               WHERE pp.producto_id = p.id AND pp.tenant_id = p.tenant_id AND proveedor.activo = TRUE
+             ), '—') AS proveedores,
              COALESCE(i.stock_actual, 0) as stock_actual,
              COALESCE(i.stock_minimo, 5) as stock_minimo,
              t.nombre as nombre_tienda

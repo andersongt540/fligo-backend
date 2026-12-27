@@ -1,6 +1,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const proveedorController = require('../src/controllers/proveedorController');
+const productoController = require('../src/controllers/productoController');
+const productoRoutes = require('../src/routes/productoRoutes');
+const proveedorRoutes = require('../src/routes/proveedorRoutes');
 
 function responseMock() {
   return {
@@ -60,4 +63,27 @@ test('rejects a blank unit cost rather than treating it as a free item', async (
   }, response);
 
   assert.equal(response.statusCode, 400);
+});
+
+test('requires a supplier when creating an inventory product', async () => {
+  const response = responseMock();
+  await productoController.crearProducto({
+    body: { codigo_sku: 'SKU-1', nombre: 'Producto', precio_base: 10 },
+    user: { tenant_id: '44444444-4444-4444-8444-444444444444' }
+  }, response);
+
+  assert.equal(response.statusCode, 400);
+});
+
+test('allows SUPERADMIN to manage products and suppliers', () => {
+  const roleGuard = (router, path) => router.stack
+    .find(layer => layer.route?.path === path && layer.route.methods.post)
+    .route.stack[0].handle;
+  for (const guard of [roleGuard(productoRoutes, '/'), roleGuard(proveedorRoutes, '/')]) {
+    const response = responseMock();
+    let continued = false;
+    guard({ user: { rol: 'SUPERADMIN' } }, response, () => { continued = true; });
+    assert.equal(continued, true);
+    assert.equal(response.statusCode, 200);
+  }
 });
