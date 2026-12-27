@@ -7,6 +7,7 @@ router.use(verificarToken);
 
 // Endpoint accesible para todos los usuarios autenticados (filtra según su rol/tienda)
 router.get('/dashboard', reporteController.obtenerDashboardSummary);
+router.get('/productos/pdf', reporteController.obtenerProductosVendidosPdf);
 
 // Endpoints gerenciales (Solo OWNER y MANAGER)
 router.get('/tiendas', autorizarRoles('OWNER', 'MANAGER'), reporteController.obtenerVentasPorTienda);
