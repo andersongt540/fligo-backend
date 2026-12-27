@@ -13,3 +13,11 @@ Después de ejecutar el SQL, despliega o reinicia el backend y recarga el panel.
 Las compras de contado quedan pagadas y registran el método de pago. Las compras a crédito mantienen saldo y una fecha de vencimiento opcional. Cada compra aumenta el inventario de la sucursal seleccionada y conserva el detalle para el historial. Los abonos reducen el saldo; al pagarse por completo, la compra cambia a pagada.
 
 Los roles `OWNER`, `MANAGER` y `SUPERADMIN` pueden crear o editar proveedores, registrar mercancía, compras y abonos. Cada producto nuevo del inventario debe asociarse a un proveedor. Los productos asociados y el historial permanecen aislados por empresa.
+
+## Importación masiva TXT
+
+En el detalle de un proveedor se puede importar mercancía con un archivo UTF-8 separado por tabulaciones. En Inventario, la importación también solicita proveedor y sucursal; el stock inicial se registra en esa sucursal y queda trazado como movimiento de entrada. Ambos módulos ofrecen una plantilla TXT descargable.
+
+La plantilla de mercancía usa las columnas `codigo_sku`, `nombre`, `categoria`, `codigo_barras`, `descripcion`, `precio_base`, `costo` y `codigo_proveedor`. La de inventario agrega `stock_inicial` y `stock_minimo`. Los encabezados deben conservarse; SKU, nombre y precio son obligatorios. Los montos aceptan punto o coma decimal, sin separador de miles.
+
+Cada archivo admite hasta 200 productos. La importación es transaccional: si una fila es inválida o algún SKU ya existe en la empresa, no se guarda ningún producto del archivo. La carga desde Proveedores crea mercancía asociada con stock en cero; la carga desde Inventario crea los productos y aplica el stock inicial indicado. No se requiere una migración adicional.
