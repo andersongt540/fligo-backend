@@ -11,6 +11,7 @@ router.get('/:id', proveedorController.obtenerProveedor);
 router.put('/:id', autorizarRoles('OWNER', 'MANAGER', 'SUPERADMIN'), proveedorController.actualizarProveedor);
 router.get('/:id/compras', proveedorController.listarCompras);
 router.post('/:id/productos', autorizarRoles('OWNER', 'MANAGER', 'SUPERADMIN'), proveedorController.crearProductoProveedor);
+router.post('/:id/productos/importar', autorizarRoles('OWNER', 'MANAGER', 'SUPERADMIN'), proveedorController.importarProductosProveedor);
 router.post('/:id/compras', autorizarRoles('OWNER', 'MANAGER', 'SUPERADMIN'), proveedorController.registrarCompra);
 router.post('/compras/:compraId/pagos', autorizarRoles('OWNER', 'MANAGER', 'SUPERADMIN'), proveedorController.registrarPagoCompra);
 

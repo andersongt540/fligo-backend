@@ -1,5 +1,6 @@
 const db = require('../config/db');
 const { activeStore, isUuid } = require('../utils/tenantValidation');
+const { normalizeProductImport, saveProductImport } = require('../utils/productImport');
 
 const metodosPago = new Set(['EFECTIVO', 'TRANSFERENCIA', 'PAGO_MOVIL', 'TARJETA', 'DIVISA', 'OTRO']);
 const maxAmountCents = 999999999999n;
@@ -186,6 +187,47 @@ exports.crearProductoProveedor = async (req, res) => {
     if (error.code === '23505') return res.status(400).json({ success: false, error: 'El SKU ya existe en la empresa.' });
     console.error('Error en crearProductoProveedor [Fligo]:', error);
     res.status(500).json({ success: false, error: 'Error al registrar la mercancía del proveedor.' });
+  } finally {
+    client.release();
+  }
+};
+
+exports.importarProductosProveedor = async (req, res) => {
+  const { id } = req.params;
+  const { products, errors } = normalizeProductImport(req.body?.productos);
+  if (!isUuid(id)) return res.status(400).json({ success: false, error: 'El identificador del proveedor no es válido.' });
+  if (errors.length) {
+    return res.status(400).json({ success: false, error: 'Corrige los errores del archivo antes de importar.', errors });
+  }
+
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+    const supplier = await client.query(
+      'SELECT id FROM proveedores WHERE id = $1 AND tenant_id = $2 AND activo = TRUE FOR UPDATE',
+      [id, req.user.tenant_id]
+    );
+    if (!supplier.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, error: 'Proveedor no encontrado.' });
+    }
+    const created = await saveProductImport(client, {
+      tenantId: req.user.tenant_id,
+      supplierId: id,
+      products
+    });
+    await client.query('COMMIT');
+    res.status(201).json({
+      success: true,
+      data: { importados: created.length, productos: created }
+    });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    if (error.code === '23505') {
+      return res.status(409).json({ success: false, error: 'Uno o más SKU ya existen en el inventario. No se importó ningún producto.' });
+    }
+    console.error('Error en importarProductosProveedor [Fligo]:', error);
+    res.status(500).json({ success: false, error: 'Error al importar la mercancía del proveedor.' });
   } finally {
     client.release();
   }

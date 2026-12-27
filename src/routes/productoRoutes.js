@@ -5,6 +5,7 @@ const { verificarToken, autorizarRoles } = require('../middlewares/authMiddlewar
 
 router.use(verificarToken);
 
+router.post('/importar', autorizarRoles('OWNER', 'MANAGER', 'SUPERADMIN'), productoController.importarProductos);
 router.post('/', autorizarRoles('OWNER', 'MANAGER', 'SUPERADMIN'), productoController.crearProducto);
 router.get('/', productoController.obtenerProductos);
 router.post('/inventario/ajustar', autorizarRoles('OWNER', 'MANAGER', 'SUPERADMIN'), productoController.ajustarInventario);

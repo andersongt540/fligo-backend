@@ -1,5 +1,6 @@
 const db = require('../config/db');
 const { activeProduct, activeStore, isUuid } = require('../utils/tenantValidation');
+const { normalizeProductImport, saveProductImport } = require('../utils/productImport');
 
 // 1. Crear producto e inicializar inventario en las tiendas
 exports.crearProducto = async (req, res) => {
@@ -91,6 +92,57 @@ exports.crearProducto = async (req, res) => {
     }
     console.error('Error en crearProducto [Fligo]:', error);
     res.status(500).json({ success: false, error: 'Error al registrar el producto.' });
+  } finally {
+    client.release();
+  }
+};
+
+exports.importarProductos = async (req, res) => {
+  const { proveedor_id, tienda_id, productos: rows } = req.body || {};
+  const { products, errors } = normalizeProductImport(rows, { includeStock: true });
+  if (!isUuid(proveedor_id) || !isUuid(tienda_id)) {
+    return res.status(400).json({ success: false, error: 'Selecciona un proveedor y una sucursal válidos.' });
+  }
+  if (errors.length) {
+    return res.status(400).json({ success: false, error: 'Corrige los errores del archivo antes de importar.', errors });
+  }
+
+  const tenantId = req.user.tenant_id;
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+    if (!(await activeStore(client, tenantId, tienda_id))
+      || (req.user.rol === 'EMPLOYEE' && tienda_id !== req.user.tienda_id)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, error: 'La sucursal seleccionada no pertenece a la empresa o no está asignada a este usuario.' });
+    }
+    const supplier = await client.query(
+      'SELECT id FROM proveedores WHERE id = $1 AND tenant_id = $2 AND activo = TRUE FOR SHARE',
+      [proveedor_id, tenantId]
+    );
+    if (!supplier.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, error: 'El proveedor seleccionado no existe en esta empresa.' });
+    }
+    const created = await saveProductImport(client, {
+      tenantId,
+      supplierId: proveedor_id,
+      products,
+      storeId: tienda_id,
+      userId: req.user.user_id
+    });
+    await client.query('COMMIT');
+    res.status(201).json({
+      success: true,
+      data: { importados: created.length, productos: created }
+    });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    if (error.code === '23505') {
+      return res.status(409).json({ success: false, error: 'Uno o más SKU ya existen en el inventario. No se importó ningún producto.' });
+    }
+    console.error('Error en importarProductos [Fligo]:', error);
+    res.status(500).json({ success: false, error: 'Error al importar productos al inventario.' });
   } finally {
     client.release();
   }

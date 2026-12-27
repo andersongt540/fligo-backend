@@ -117,7 +117,13 @@ test('allows SUPERADMIN to manage products and suppliers', () => {
   const roleGuard = (router, path) => router.stack
     .find(layer => layer.route?.path === path && layer.route.methods.post)
     .route.stack[0].handle;
-  for (const guard of [roleGuard(productoRoutes, '/'), roleGuard(proveedorRoutes, '/')]) {
+  const guards = [
+    roleGuard(productoRoutes, '/'),
+    roleGuard(productoRoutes, '/importar'),
+    roleGuard(proveedorRoutes, '/'),
+    roleGuard(proveedorRoutes, '/:id/productos/importar')
+  ];
+  for (const guard of guards) {
     const response = responseMock();
     let continued = false;
     guard({ user: { rol: 'SUPERADMIN' } }, response, () => { continued = true; });
