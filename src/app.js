@@ -20,6 +20,7 @@ const leadRoutes = require('./routes/leadRoutes');
 const comunicacionRoutes = require('./routes/comunicacionRoutes');
 const configuracionRoutes = require('./routes/configuracionRoutes');
 const suscripcionRoutes = require('./routes/suscripcionRoutes');
+const proveedorRoutes = require('./routes/proveedorRoutes');
 
 const app = express();
 const defaultOrigins = process.env.NODE_ENV === 'production'
@@ -58,6 +59,7 @@ app.use('/api/leads', leadRoutes);
 app.use('/api/comunicaciones', comunicacionRoutes);
 app.use('/api/configuracion', configuracionRoutes);
 app.use('/api/suscripciones', suscripcionRoutes);
+app.use('/api/proveedores', proveedorRoutes);
 app.use('/api', ventaRoutes);
 
 // Manejo de Rutas Inexistentes (404)
